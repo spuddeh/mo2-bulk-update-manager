@@ -9,7 +9,7 @@ import time
 from typing import Optional
 
 try:
-    from PyQt5.QtCore import QRect, Qt, QTimer, QUrl
+    from PyQt5.QtCore import QItemSelectionModel, QRect, Qt, QTimer, QUrl
     from PyQt5.QtGui import (
         QBrush,
         QDesktopServices,
@@ -21,7 +21,9 @@ try:
         QAbstractItemView,
         QApplication,
         QCheckBox,
+        QComboBox,
         QDialog,
+        QGridLayout,
         QHBoxLayout,
         QHeaderView,
         QInputDialog,
@@ -32,6 +34,7 @@ try:
         QProgressBar,
         QPushButton,
         QSplitter,
+        QStyle,
         QTabWidget,
         QTextBrowser,
         QTreeWidget,
@@ -40,7 +43,7 @@ try:
         QWidget,
     )
 except ImportError:
-    from PyQt6.QtCore import QRect, Qt, QTimer, QUrl
+    from PyQt6.QtCore import QItemSelectionModel, QRect, Qt, QTimer, QUrl
     from PyQt6.QtGui import (
         QBrush,
         QDesktopServices,
@@ -52,7 +55,9 @@ except ImportError:
         QAbstractItemView,
         QApplication,
         QCheckBox,
+        QComboBox,
         QDialog,
+        QGridLayout,
         QHBoxLayout,
         QHeaderView,
         QInputDialog,
@@ -63,6 +68,7 @@ except ImportError:
         QProgressBar,
         QPushButton,
         QSplitter,
+        QStyle,
         QTabWidget,
         QTextBrowser,
         QTreeWidget,
@@ -87,7 +93,6 @@ from .scanner import (
     clear_ignored_version,
     collect_mods,
     is_ignored,
-    nexus_domain,
     versions_match,
 )
 from .theme import Theme
@@ -109,7 +114,7 @@ def mo2_version(organizer: mobase.IOrganizer) -> str:
 
 
 class _OtherGameDownload(Exception):
-    """The file belongs to a game other than the managed one, on MO2 2.5.2."""
+    """MO2 2.5.2 would ask the wrong Nexus page for this file."""
 
 
 def _start_nexus_download(
@@ -122,12 +127,19 @@ def _start_nexus_download(
     Downloads tab's row count at the time of the call, which every download in
     one batch shares and which is not the row the download ends up on
     (downloadmanager.cpp:1910 in 2.5.2). It also always uses the managed
-    game's domain, so a file from any other game's page raises
-    `_OtherGameDownload` there rather than fetching the wrong mod.
+    game's `gameNexusName()`, so a file from any other page raises
+    `_OtherGameDownload` there instead of fetching the wrong mod.
+
+    The comparison is with that raw name, not with `nexus_domain`, which fills
+    in a domain where the game plugin has none. Tale of Two Wastelands, Skyrim
+    VR and Fallout 4 VR all report an empty name, and 2.5.2 then requests
+    `/games//mods/...`, gets a 404 and drops the download.
     """
     if hasattr(manager, "startDownloadNexusFileForGame"):
         return manager.startDownloadNexusFileForGame(domain, mod_id, file_id)
-    if domain.lower() != nexus_domain(organizer, "").lower():
+    game = organizer.managedGame()
+    managed = (game.gameNexusName() or "") if game is not None else ""
+    if domain.lower() != managed.lower():
         raise _OtherGameDownload(domain)
     manager.startDownloadNexusFile(mod_id, file_id)
     return None
@@ -311,9 +323,95 @@ _CONFIRM_ROW_HEIGHT = 22
 # away, long enough to cost nothing across a batch of several hundred.
 _INSTALLER_FOCUS_MS = 120
 
+# What to do when MO2 finds that the mod being installed already exists. The
+# keys other than "ask" map to the object name of the button that does it on
+# MO2's own "Mod Exists" window (queryoverwritedialog.ui, the same in 2.5.2 and
+# the 2.5.3 betas).
+_OVERWRITE_DIALOG = "QueryOverwriteDialog"
+_OVERWRITE_BUTTONS = {"merge": "mergeBtn", "replace": "replaceBtn"}
+_OVERWRITE_OPTIONS = (
+    ("ask", "Ask for each mod"),
+    ("merge", "Merge all"),
+    ("replace", "Replace all"),
+)
+# MO2's "Quick Install" window, which only asks for the mod's name
+# (simpleinstalldialog.ui). The other installers ask for the name on a window
+# that also holds real choices, so they are always left to the user.
+_QUICK_INSTALL_DIALOG = "SimpleInstallDialog"
+_QUICK_INSTALL_BUTTON = "okBtn"
+_NAME_OPTIONS = (
+    ("ask", "Ask for each mod"),
+    ("keep", "Keep every mod's current name"),
+)
+# The mod name field, named the same in every installer MO2 ships.
+_INSTALLER_NAME_FIELD = "nameCombo"
+
+# The icon MO2's mod list puts on a mod with a long note (modflagicondelegate.cpp).
+# It is compiled into MO2, so any plugin can load it by this path.
+_MO2_NOTE_ICON = ":/MO/gui/emblem_notes"
+
+# More pages than this in one go asks first.
+_MANY_PAGES = 10
+
 # The columns every "which files" confirmation shows, so the download plan and
 # the free-account page list read as the same table.
 _FILE_HEADERS = ("Mod", "File", "Version", "Size", "Note")
+
+
+class ModTree(QTreeWidget):
+    """The mod list: extended selection that survives clicking a checkbox.
+
+    Qt reduces a selection to one row on an ordinary press, checkbox included,
+    before the tick changes. Holding the selection for a press on the checkbox
+    of a selected row lets that tick apply to every selected row.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self._holding = False
+
+    def mousePressEvent(self, event):
+        self._hold_for(event)
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        self._hold_for(event)
+        super().mouseDoubleClickEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        self._holding = False
+
+    def selectionCommand(self, index, event=None):
+        # Qt asks more than once per press, and not always with the event, so
+        # the decision is made once in _hold_for.
+        if self._holding:
+            return QItemSelectionModel.SelectionFlag.NoUpdate
+        return super().selectionCommand(index, event)
+
+    def _hold_for(self, event) -> None:
+        index = self.indexAt(event.pos())
+        self._holding = (
+            event.button() == Qt.MouseButton.LeftButton
+            and event.modifiers() == Qt.KeyboardModifier.NoModifier
+            and self._on_checkbox(index, event.pos())
+            and self.selectionModel().isSelected(index)
+        )
+
+    def _on_checkbox(self, index, pos) -> bool:
+        if not index.isValid() or index.column() != 0:
+            return False
+        if index.data(Qt.ItemDataRole.CheckStateRole) is None:
+            return False
+        style = self.style()
+        width = style.pixelMetric(
+            QStyle.PixelMetric.PM_IndicatorWidth, None, self
+        ) + 2 * (
+            style.pixelMetric(QStyle.PixelMetric.PM_FocusFrameHMargin, None, self) + 1
+        )
+        left = self.visualRect(index).left()
+        return left <= pos.x() < left + width
 
 
 class ConfirmListDialog(QDialog):
@@ -328,6 +426,10 @@ class ConfirmListDialog(QDialog):
     ``choices`` are ``(key, text)`` pairs, left to right. `choice` is the key
     of the button that was pressed, or the empty string if the window was
     closed, so a caller with three buttons reads the same way as one with two.
+
+    ``options`` are ``(name, label, tooltip, pairs)``, one drop-down each, where
+    ``pairs`` are ``(key, text)`` and the first one starts selected.
+    ``option(name)`` is the key showing when the window closed.
     """
 
     def __init__(
@@ -340,9 +442,11 @@ class ConfirmListDialog(QDialog):
         footer: str = "",
         choices=(),
         default: str = "",
+        options=(),
     ):
         super().__init__(parent)
         self._choice = ""
+        self._options: dict = {}
         self.setWindowTitle(title)
         self.setWindowIcon(QIcon(_ICON_PATH))
         self.setSizeGripEnabled(True)
@@ -376,6 +480,21 @@ class ConfirmListDialog(QDialog):
         _autofit(self._tree)
         layout.addWidget(self._tree, 1)
 
+        if options:
+            grid = QGridLayout()
+            for line, (name, text, tip, pairs) in enumerate(options):
+                label = QLabel(text)
+                label.setToolTip(tip)
+                grid.addWidget(label, line, 0)
+                box = QComboBox()
+                box.setToolTip(tip)
+                for key, choice in pairs:
+                    box.addItem(choice, key)
+                grid.addWidget(box, line, 1)
+                self._options[name] = box
+            grid.setColumnStretch(2, 1)
+            layout.addLayout(grid)
+
         if footer:
             note = QLabel(footer)
             note.setWordWrap(True)
@@ -396,6 +515,9 @@ class ConfirmListDialog(QDialog):
 
     def choice(self) -> str:
         return self._choice
+
+    def option(self, name: str) -> str:
+        return str(self._options[name].currentData())
 
     def _pick(self, key: str) -> None:
         self._choice = key
@@ -461,6 +583,9 @@ class BulkUpdateManagerDialog(QDialog):
         # The installer window most recently brought to the front, so it is
         # raised once rather than on every tick. See _raise_installer_window.
         self._raised_window = None
+        # What to answer MO2's own windows for the install in progress. See
+        # _answer_installer.
+        self._answers = InstallAnswers()
         # The row whose changelog and file list are wanted once the selection
         # stops moving. See _on_selection_changed.
         self._pending_details: Optional[ModEntry] = None
@@ -517,7 +642,7 @@ class BulkUpdateManagerDialog(QDialog):
         self._filter_box.setClearButtonEnabled(True)
         self._filter_box.setToolTip(
             "Matches the mod name, the file line, the Nexus page name, the note "
-            "on the row and any note you wrote yourself.\n"
+            "on the row, any note you wrote yourself and the mod's MO2 notes.\n"
             "Ticks you have already made survive filtering, so a hidden row that "
             "is ticked still downloads."
         )
@@ -529,12 +654,13 @@ class BulkUpdateManagerDialog(QDialog):
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        self._tree = QTreeWidget()
-        self._tree.setColumnCount(5)
-        self._tree.setHeaderLabels(["Mod", "File", "Installed", "Latest", "Notes"])
+        self._tree = ModTree()
+        self._tree.setColumnCount(6)
+        self._tree.setHeaderLabels(
+            ["Mod", "File", "Installed", "Latest", "Notes", "MO2 notes"]
+        )
         self._tree.setRootIsDecorated(True)
         self._tree.setAlternatingRowColors(True)
-        self._tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         _make_scrollable(self._tree)
         self._tree.itemSelectionChanged.connect(self._on_selection_changed)
         self._tree.itemDoubleClicked.connect(lambda *_: self._open_page())
@@ -609,7 +735,8 @@ class BulkUpdateManagerDialog(QDialog):
         self._select_all = QCheckBox("Select all")
         self._select_all.setToolTip(
             "Tick every update and every pending install the filter is showing.\n"
-            "Superseded rows are left alone -- each one is a judgement call."
+            "Superseded rows are left alone -- each one is a judgement call.\n"
+            "To tick a few, select them with Ctrl or Shift and click one checkbox."
         )
         # Tristate so it can show "some" while rows move between groups on
         # their own. `clicked` rather than `stateChanged`, so that programmatic
@@ -1117,7 +1244,8 @@ class BulkUpdateManagerDialog(QDialog):
     def _populate(self, entries: list) -> None:
         # A rebuild can happen mid-session now that download rows move on their
         # own, so anything the user has set by hand has to survive it.
-        selected = self._current_entry()
+        current = self._current_entry()
+        selected = {id(e) for e in self._selected_entries(visible_only=False)}
         ticked = {id(e) for e in self._checked_entries()}
 
         # Building the tree emits itemChanged for every cell; on a large modlist
@@ -1125,27 +1253,32 @@ class BulkUpdateManagerDialog(QDialog):
         self._tree.blockSignals(True)
         try:
             self._populate_tree(entries)
-            self._restore_state(selected, ticked)
+            self._restore_state(current, selected, ticked)
         finally:
             self._tree.blockSignals(False)
         self._on_item_changed()
 
-    def _restore_state(self, selected, ticked: set) -> None:
+    def _restore_state(self, current, selected: set, ticked: set) -> None:
         for item in self._update_items():
             entry = item.data(0, _ENTRY_ROLE)
             if entry is not None and id(entry) in ticked:
                 item.setCheckState(0, Qt.CheckState.Checked)
 
-        if selected is None:
-            return
+        rows = []
         for i in range(self._tree.topLevelItemCount()):
             group = self._tree.topLevelItem(i)
             for j in range(group.childCount()):
                 child = group.child(j)
-                if child.data(0, _ENTRY_ROLE) is selected:
+                entry = child.data(0, _ENTRY_ROLE)
+                if entry is current and current is not None:
+                    # Reduces the selection to this row, so it comes before the
+                    # rest of the selection is put back.
                     self._tree.setCurrentItem(child)
                     self._tree.scrollToItem(child)
-                    return
+                if id(entry) in selected:
+                    rows.append(child)
+        for child in rows:
+            child.setSelected(True)
 
     def _populate_tree(self, entries: list) -> None:
         self._tree.clear()
@@ -1154,6 +1287,8 @@ class BulkUpdateManagerDialog(QDialog):
         bold = QFont()
         bold.setBold(True)
         muted = QBrush(theme.muted())
+
+        note_icon = QIcon(_MO2_NOTE_ICON)
 
         hidden_groups = set()
         if not self._flag("show_up_to_date", True):
@@ -1169,7 +1304,7 @@ class BulkUpdateManagerDialog(QDialog):
                 continue
 
             group = QTreeWidgetItem(
-                self._tree, [f"{title} ({len(members)})", "", "", "", ""]
+                self._tree, [f"{title} ({len(members)})", "", "", "", "", ""]
             )
             group.setFont(0, bold)
             group.setForeground(0, QBrush(theme.colour(status)))
@@ -1192,6 +1327,7 @@ class BulkUpdateManagerDialog(QDialog):
                         entry.installed_version or "-",
                         entry.latest_version or "-",
                         _notes_cell(entry),
+                        _shorten(entry.mo2_comment),
                     ],
                 )
                 item.setData(0, _ENTRY_ROLE, entry)
@@ -1199,11 +1335,18 @@ class BulkUpdateManagerDialog(QDialog):
                     # The cell is shortened to keep the column narrow, so the
                     # whole note has to be reachable without opening a tab.
                     item.setToolTip(4, entry.note)
+                if entry.mo2_note:
+                    item.setToolTip(5, _mo2_tooltip(entry))
+                if entry.mo2_notes_html:
+                    if note_icon.availableSizes():
+                        item.setIcon(5, note_icon)
+                    elif not entry.mo2_comment:
+                        item.setText(5, "(long note)")
                 # The name keeps the theme's own text colour so it stays
                 # readable; the category shows as a mark beside it.
                 if status in _MARKED:
                     item.setIcon(0, theme.dot(status))
-                for column in (1, 4):
+                for column in (1, 4, 5):
                     item.setForeground(column, muted)
                 if status in _CHECKABLE:
                     item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
@@ -1323,10 +1466,32 @@ class BulkUpdateManagerDialog(QDialog):
 
         return shown, total
 
-    def _on_item_changed(self, *_):
+    def _on_item_changed(self, item=None, column: int = 0):
+        if item is not None and column == 0:
+            self._spread_tick(item)
         self._download_btn.setEnabled(bool(self._checked_entries(_DOWNLOADABLE)))
         self._install_btn.setEnabled(bool(self._checked_entries(_INSTALLABLE)))
         self._sync_select_all()
+
+    def _spread_tick(self, item) -> None:
+        """Copy a tick made on one selected row to the rest of the selection."""
+        rows = self._selected_items()
+        if len(rows) < 2 or not any(row is item for row in rows):
+            return
+        self._set_ticks(rows, item.checkState(0))
+
+    def _set_ticks(self, items: list, state) -> None:
+        """Tick or clear these rows, leaving alone any that has no checkbox."""
+        blocked = self._tree.blockSignals(True)
+        try:
+            for item in items:
+                entry = item.data(0, _ENTRY_ROLE)
+                if entry is not None and entry.status in _CHECKABLE:
+                    item.setCheckState(0, state)
+        finally:
+            self._tree.blockSignals(blocked)
+        # Blocked signals also skip the view's own repaint.
+        self._tree.viewport().update()
 
     def _sync_select_all(self) -> None:
         """Make the master checkbox describe the rows rather than lead them.
@@ -1401,6 +1566,29 @@ class BulkUpdateManagerDialog(QDialog):
             if item.checkState(0) == Qt.CheckState.Checked
         ]
 
+    def _selected_items(self, visible_only: bool = True) -> list:
+        """Selected mod rows, top to bottom.
+
+        Qt keeps a row selected after the filter hides it or its group is
+        collapsed. ``visible_only`` drops those, so an action on the selection
+        never reaches a mod that is not on screen.
+        """
+        rows = []
+        for i in range(self._tree.topLevelItemCount()):
+            group = self._tree.topLevelItem(i)
+            if visible_only and (group.isHidden() or not group.isExpanded()):
+                continue
+            for j in range(group.childCount()):
+                child = group.child(j)
+                if child.isSelected() and not (visible_only and child.isHidden()):
+                    rows.append(child)
+        return rows
+
+    def _selected_entries(self, visible_only: bool = True) -> list:
+        return [
+            item.data(0, _ENTRY_ROLE) for item in self._selected_items(visible_only)
+        ]
+
     def _current_entry(self) -> Optional[ModEntry]:
         item = self._tree.currentItem()
         return item.data(0, _ENTRY_ROLE) if item is not None else None
@@ -1411,6 +1599,10 @@ class BulkUpdateManagerDialog(QDialog):
         item = self._tree.itemAt(pos)
         entry = item.data(0, _ENTRY_ROLE) if item is not None else None
         if entry is None:
+            return
+        rows = self._selected_items()
+        if len(rows) > 1 and item.isSelected():
+            self._on_selection_menu(pos, rows)
             return
         self._tree.setCurrentItem(item)
 
@@ -1530,6 +1722,82 @@ class BulkUpdateManagerDialog(QDialog):
         # rebuilds a tree Qt has not finished laying out -- which is how a saved
         # note stayed invisible until the window was reopened.
         QTimer.singleShot(0, handler)
+
+    def _on_selection_menu(self, pos, rows: list) -> None:
+        """Right-click with several rows selected: act on all of them.
+
+        Each action goes to the rows it can apply to and is worded with that
+        number, so a mixed selection never claims to do more than it will.
+        """
+        entries = [row.data(0, _ENTRY_ROLE) for row in rows]
+        downloadable = [e for e in entries if e.status in _DOWNLOADABLE]
+        installable = [
+            e for e in entries if e.status in _INSTALLABLE and e.download is not None
+        ]
+        checkable = [
+            row for row, e in zip(rows, entries) if e.status in _CHECKABLE
+        ]
+
+        menu = QMenu(self._tree)
+        menu.setToolTipsVisible(True)
+        chosen: dict = {}
+
+        def add(handler, text: str, tip: str = ""):
+            action = menu.addAction(text)
+            if tip:
+                action.setToolTip(tip)
+            chosen[action] = handler
+
+        if downloadable:
+            count = len(downloadable)
+            if self._premium is False:
+                add(
+                    lambda: self._download_entries(downloadable),
+                    f"Open {count} download page(s)",
+                    "Your account is not Premium, so this opens each file on "
+                    "Nexus for you to click 'Mod Manager Download'.",
+                )
+            else:
+                add(
+                    lambda: self._download_entries(downloadable),
+                    f"Download {count} mod(s)",
+                    "Send these to MO2's downloads, whatever is ticked.",
+                )
+        if installable:
+            add(
+                lambda: self._install_entries(installable),
+                f"Install {len(installable)} downloaded mod(s)",
+                "Run MO2's installer on each archive already in your downloads "
+                "folder.",
+            )
+        if checkable:
+            menu.addSeparator()
+            add(
+                lambda: self._tick_entries(checkable, Qt.CheckState.Checked),
+                f"Tick {len(checkable)} mod(s)",
+            )
+            add(
+                lambda: self._tick_entries(checkable, Qt.CheckState.Unchecked),
+                f"Untick {len(checkable)} mod(s)",
+            )
+        menu.addSeparator()
+        add(
+            lambda: self._open_pages(entries),
+            f"Open {len(_page_urls(entries))} page(s) on Nexus",
+        )
+
+        handler = chosen.get(menu.exec(self._tree.viewport().mapToGlobal(pos)))
+        # From the event loop, for the reason given in _on_context_menu.
+        if handler is not None:
+            QTimer.singleShot(0, handler)
+
+    def _tick_entries(self, items: list, state) -> None:
+        try:
+            self._set_ticks(items, state)
+        except RuntimeError:
+            # A finished download rebuilt the list between the menu and this.
+            return
+        self._on_item_changed()
 
     def _mod_of(self, entry: ModEntry):
         try:
@@ -1826,6 +2094,8 @@ class BulkUpdateManagerDialog(QDialog):
             rows.append(("Offered anyway", entry.forced_version))
         if entry.note:
             rows.append(("Your note" + _note_age(entry), entry.note))
+        if entry.mo2_note:
+            rows.append(("MO2 notes", entry.mo2_note))
         if entry.download is not None:
             rows.append(("Already downloaded", entry.download.file_name))
 
@@ -2057,6 +2327,21 @@ class BulkUpdateManagerDialog(QDialog):
         if entry is not None:
             QDesktopServices.openUrl(QUrl(entry.page_url))
 
+    def _open_pages(self, entries: list) -> None:
+        urls = _page_urls(entries)
+        if len(urls) > _MANY_PAGES:
+            answer = QMessageBox.question(
+                self,
+                "Open on Nexus",
+                f"Open {len(urls)} pages in your browser?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        for url in urls:
+            QDesktopServices.openUrl(QUrl(url))
+
     def _on_install(self) -> None:
         self._install_entries(self._checked_entries(_INSTALLABLE))
 
@@ -2072,7 +2357,8 @@ class BulkUpdateManagerDialog(QDialog):
         if not targets:
             return
 
-        choice = self._confirm_list(
+        box = ConfirmListDialog(
+            self,
             "Install downloaded archives",
             f"Install {len(targets)} archive(s) already in your downloads folder?",
             ("Mod", "Archive", "Note"),
@@ -2083,9 +2369,40 @@ class BulkUpdateManagerDialog(QDialog):
             ),
             choices=(("install", "Install"), ("cancel", "Cancel")),
             default="install",
+            options=(
+                (
+                    "name",
+                    "Mod name:",
+                    "Answers MO2's 'Quick Install' window for every mod in this "
+                    "list, keeping the name the mod has now.\n"
+                    "A FOMOD or any other installer with choices to make still "
+                    "opens.",
+                    _NAME_OPTIONS,
+                ),
+                (
+                    "overwrite",
+                    "If the mod already exists:",
+                    "Answers MO2's 'Mod Exists' window for every mod in this list.\n"
+                    "Merge writes the new files over the old ones and keeps the "
+                    "rest.\n"
+                    "Replace deletes everything in the mod's folder first, "
+                    "including files you added yourself.\n"
+                    "MO2's 'Keep Backup' tick stays as you last left it.\n"
+                    "If you rename a mod in its installer, MO2 asks as usual.",
+                    _OVERWRITE_OPTIONS,
+                ),
+            ),
         )
-        if choice != "install":
+        box.exec()
+        if box.choice() != "install":
             return
+        overwrite, name_choice = box.option("overwrite"), box.option("name")
+        _log.info(
+            tag(
+                f"Installing {len(targets)} archive(s); mod name: {name_choice}, "
+                f"mod exists: {overwrite}"
+            )
+        )
 
         hide_after = self._hide_downloads_after_install()
         installed, hidden, failed = 0, 0, []
@@ -2095,6 +2412,9 @@ class BulkUpdateManagerDialog(QDialog):
         focus = self._watch_for_installer_window()
         try:
             for entry in targets:
+                self._answers = InstallAnswers(
+                    overwrite, name_choice == "keep", entry.display_name
+                )
                 try:
                     result = self._organizer.installMod(
                         entry.download.path, entry.display_name
@@ -2109,6 +2429,7 @@ class BulkUpdateManagerDialog(QDialog):
                     continue
 
                 installed += 1
+                self._save_installed_mod(result)
                 # Remembered because the rescan below reads meta.ini off disk and
                 # MO2 has not written this file id there yet. See _seed_installed_ids.
                 # Keyed on the mod MO2 says it created, not on the row's own name:
@@ -2137,6 +2458,7 @@ class BulkUpdateManagerDialog(QDialog):
         finally:
             focus.stop()
             self._raised_window = None
+            self._answers = InstallAnswers()
 
         if failed:
             self._confirm_list(
@@ -2155,6 +2477,22 @@ class BulkUpdateManagerDialog(QDialog):
 
         if installed:
             self._start_scan(deep=False)
+
+    def _save_installed_mod(self, mod) -> None:
+        """Have MO2 write a mod's meta.ini as soon as it is installed.
+
+        `installMod` returns with the new Nexus file id in memory only
+        (organizercore.cpp, installArchive). The next install re-reads every
+        mod from disk, and if that comes before MO2's own save the id is lost
+        for good. Storing a plugin setting saves the whole file at once
+        (modinforegular.cpp, setPluginSetting), so the note is stored again
+        unchanged.
+        """
+        try:
+            note = mod.pluginSettings(self._plugin_name).get(NOTE_SETTING)
+            mod.setPluginSetting(self._plugin_name, NOTE_SETTING, note or "")
+        except Exception as exc:
+            _log.warning(tag(f"Could not save an installed mod's meta.ini: {exc}"))
 
     def _install_from_disk(self, entry, info: dict, found) -> None:
         """Install one archive already on disk, without a download or a rescan first.
@@ -2438,9 +2776,9 @@ class BulkUpdateManagerDialog(QDialog):
                 failed.append(
                     (
                         entry.display_name,
-                        f"This file is on the {entry.domain} Nexus page. MO2 2.5.2 only "
-                        "downloads files for the managed game, so use 'Open on Nexus' "
-                        "and click 'Mod Manager Download'.",
+                        f"MO2 2.5.2 cannot fetch files from the {entry.domain} Nexus "
+                        "page for a plugin in this instance. Use 'Open on Nexus' and "
+                        "click 'Mod Manager Download', or update to MO2 2.5.3.",
                     )
                 )
                 continue
@@ -2551,6 +2889,8 @@ class BulkUpdateManagerDialog(QDialog):
         window = QApplication.activeModalWidget()
         if window is None or window is self:
             return
+        if self._answer_installer(window):
+            return
         # Raising on every tick would fight the user, who is entitled to put a
         # screenshot or a readme in front of the installer while deciding.
         if window is self._raised_window:
@@ -2561,6 +2901,39 @@ class BulkUpdateManagerDialog(QDialog):
             window.activateWindow()
         except Exception as exc:
             _log.debug(tag(f"Could not raise the installer window: {exc}"))
+
+    def _answer_installer(self, window) -> bool:
+        """Press the chosen button on MO2's name and "Mod Exists" windows.
+
+        `installMod` takes neither choice, so the window's own button is the
+        only way to give one. Anything not recognised is left on screen for the
+        user to answer.
+        """
+        try:
+            if window.objectName() == _OVERWRITE_DIALOG:
+                button_name = self._answers.take_overwrite()
+                button = (
+                    window.findChild(QPushButton, button_name) if button_name else None
+                )
+            else:
+                field = window.findChild(QComboBox, _INSTALLER_NAME_FIELD)
+                if field is None:
+                    return False
+                button = None
+                if window.objectName() == _QUICK_INSTALL_DIALOG:
+                    name = self._answers.take_name()
+                    if name:
+                        field.setCurrentText(name)
+                        button = window.findChild(QPushButton, _QUICK_INSTALL_BUTTON)
+                self._answers.saw_name(field.currentText())
+
+            if button is None:
+                return False
+            button.click()
+            return True
+        except Exception as exc:
+            _log.warning(tag(f"Could not answer MO2's installer window: {exc}"))
+            return False
 
     # -- teardown ----------------------------------------------------------
 
@@ -2578,6 +2951,47 @@ class BulkUpdateManagerDialog(QDialog):
 
 
 # -- helpers ---------------------------------------------------------------
+
+
+class InstallAnswers:
+    """What to answer MO2's own windows during one install.
+
+    Replace deletes a mod's folder, and that window does not say which mod it
+    is about. Every installer lets the user type another name, so the last name
+    seen in one has to be the mod this install was started for. If it is not,
+    the answer was given about a different mod and the user is asked.
+
+    Each is given once: a second window in the same install means the first
+    answer did not settle it.
+    """
+
+    def __init__(
+        self, overwrite: str = "ask", keep_name: bool = False, mod_name: str = ""
+    ):
+        self._button = _OVERWRITE_BUTTONS.get(overwrite, "")
+        self._keep_name = keep_name
+        self._expected = mod_name
+        self._seen = mod_name
+
+    def saw_name(self, name: str) -> None:
+        self._seen = str(name)
+
+    def take_name(self) -> str:
+        """The name to accept on the Quick Install window, or '' to ask."""
+        keep, self._keep_name = self._keep_name, False
+        return self._expected if keep else ""
+
+    def take_overwrite(self) -> str:
+        """The button to press on the "Mod Exists" window, or '' to ask."""
+        button, self._button = self._button, ""
+        if self._seen.strip().lower() != self._expected.strip().lower():
+            return ""
+        return button
+
+
+def _page_urls(entries: list) -> list:
+    """Each Nexus page once, since several mods can come from the same one."""
+    return list(dict.fromkeys(entry.page_url for entry in entries))
 
 
 # A note the user wrote, marked so it is not read as something the scan said.
@@ -2700,11 +3114,30 @@ def _note_label(entry) -> str:
     if not entry.note:
         return ""
 
-    text = " ".join(entry.note.split())
+    return f"{_NOTE_MARK}{_note_age(entry)} {_shorten(entry.note)}"
+
+
+def _mo2_tooltip(entry) -> str:
+    """What MO2's mod list shows on hover: the short note, then the long one.
+
+    The long note keeps its formatting, as it does there (modlist.cpp,
+    FLAG_NOTES). The short one is plain text, so it is escaped.
+    """
+    short = f"<p><i>{html.escape(entry.mo2_comment)}</i></p>" if entry.mo2_comment else ""
+    return short + entry.mo2_notes_html
+
+
+def _mo2_line(entry) -> str:
+    """MO2's notes on one line, with a bar where each line ended."""
+    return " | ".join(entry.mo2_note.split("\n"))
+
+
+def _shorten(note: str) -> str:
+    """A note as one line, cut to what a column can hold."""
+    text = " ".join(note.split())
     if len(text) > _NOTE_LIMIT:
         text = text[: _NOTE_LIMIT - 1].rstrip() + "…"
-
-    return f"{_NOTE_MARK}{_note_age(entry)} {text}"
+    return text
 
 
 def _file_rows(plan: list) -> list:
@@ -2722,15 +3155,18 @@ def _file_rows(plan: list) -> list:
 
 
 def _note_line(entry) -> str:
-    """The user's note as one marked line, whole, for a confirmation list.
+    """The user's note and MO2's, as one whole line, for a confirmation list.
 
     Not shortened the way the Notes column is: a confirmation sizes its columns
     to their content and scrolls sideways, and this is the last chance to read
     the reason before acting against it.
     """
-    if not entry.note:
-        return ""
-    return f"{_NOTE_MARK}{_note_age(entry)} {' '.join(entry.note.split())}"
+    parts = []
+    if entry.note:
+        parts.append(f"{_NOTE_MARK}{_note_age(entry)} {' '.join(entry.note.split())}")
+    if entry.mo2_note:
+        parts.append(f"MO2: {_mo2_line(entry)}")
+    return "   ".join(parts)
 
 
 def _notes_cell(entry) -> str:
@@ -2747,7 +3183,7 @@ def _matches(entry, terms: list) -> bool:
     """Whether a row answers to every word typed in the filter box.
 
     Searches everything on the row that carries words -- the mod name, the file
-    line, the Nexus page name, the scan's own note and the user's. Versions are
+    line, the Nexus page name, the scan's own note, the user's and MO2's. Versions are
     deliberately left out: typing "1.2" to find a mod would otherwise match
     every row that happens to sit on that version.
     """
@@ -2760,6 +3196,7 @@ def _matches(entry, terms: list) -> bool:
             entry.message,
             entry.nexus_name,
             entry.note,
+            entry.mo2_note,
         )
     ).lower()
     return all(term in haystack for term in terms)

@@ -25,6 +25,7 @@ exposes no accessor for it.
 
 from __future__ import annotations
 
+import html
 import os
 import re
 from typing import Optional
@@ -71,6 +72,19 @@ def _text(value) -> str:
     return "" if value is None else str(value)
 
 
+def plain_text(markup) -> str:
+    """The words in a rich-text note, one line per paragraph.
+
+    MO2 stores the Notes tab as a whole HTML document, stylesheet included.
+    """
+    text = re.sub(r"(?is)<(head|style|script)\b.*?</\1\s*>", "", _text(markup))
+    text = re.sub(r"\s*\n\s*", " ", text)
+    text = re.sub(r"(?i)<br\b[^>]*>|</(p|li|h[1-6]|tr|div)\s*>", "\n", text)
+    text = html.unescape(re.sub(r"(?s)<[^>]*>", "", text))
+    lines = (" ".join(line.split()) for line in text.split("\n"))
+    return "\n".join(line for line in lines if line)
+
+
 class ModEntry:
     """One installed mod that can be checked against Nexus."""
 
@@ -98,6 +112,9 @@ class ModEntry:
         "forced_version",
         "note",
         "note_version",
+        "mo2_comment",
+        "mo2_notes_html",
+        "mo2_note",
         "chain_id",
         "chain_position",
     )
@@ -151,6 +168,15 @@ class ModEntry:
         # their own words, and the latest version at the time they wrote it.
         self.note = _text(settings.get(NOTE_SETTING))
         self.note_version = _text(settings.get(NOTE_VERSION_SETTING))
+        # MO2 keeps two notes on a mod: `comments()` is the one-line text in its
+        # Notes column, `notes()` the rich text below it on the mod's Notes tab.
+        # `mo2_note` is the words of both, one line each, the short one first.
+        self.mo2_comment = " ".join(_text(mod.comments()).split())
+        long_note = plain_text(mod.notes())
+        self.mo2_notes_html = _text(mod.notes()) if long_note else ""
+        self.mo2_note = "\n".join(
+            part for part in (self.mo2_comment, long_note) if part
+        )
         # The v3 update chain this mod's installed file belongs to, and where
         # in that chain it sits. `position` is Nexus's own ordering: higher is
         # newer, and it does not depend on parsing the version string.

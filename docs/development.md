@@ -2,7 +2,7 @@
 
 The plugin is an `IPluginTool`. It imports `mobase` and PyQt from MO2's own embedded interpreter,
 neither of which exists on a normal Python install, so **the only complete test is a restart and
-rescan inside MO2**. Three harnesses exist to keep that loop short. Each is useful for one thing and
+rescan inside MO2**. Four harnesses exist to keep that loop short. Each is useful for one thing and
 blind to the rest, and saying which is the point.
 
 ## `tools/umd_debug.py`
@@ -74,10 +74,26 @@ instances and died on the first scan, because nothing outside a live scan calls 
 changed function directly proves less than it looks like it does, because it reaches the code it was
 written against and nothing around it.
 
+## `tools/test_window.py`
+
+Builds the real window with the PyQt6 that ships inside an MO2 instance, and sends it real clicks.
+
+```bash
+python tools/test_window.py "D:/path/to/an/MO2/instance"
+```
+
+It covers selecting and ticking rows, the MO2 notes column, and answering MO2's *Mod Exists* window.
+It needs the same Python minor version as the instance: 3.13 for the 2.5.3 betas.
+
+Leave the keyboard alone while it runs. Windows shares the real Ctrl and Shift state with the test, so
+it stops with `INTERRUPTED` if a click arrives with the wrong keys. Run it again when that happens.
+
+**Blind spot:** MO2 is not running. The *Mod Exists* window is a copy with the same object names.
+
 ## What none of them reach
 
-Anything that paints, and anything that actually calls MO2: `installMod`, `setPluginSetting`,
-`downloadManager()`, theme colours, the tree widget, geometry restore. Those are checked by
+Anything that actually calls MO2: `installMod`, `setPluginSetting`, `downloadManager()`. Theme
+colours and geometry restore are not covered either. Those are checked by
 installing into an instance and restarting it, and there is no substitute.
 
 ## Ground rules

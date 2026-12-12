@@ -19,6 +19,32 @@ The window's size and position are **not** settings. They are remembered under
 area the first time, floored so it never comes up too small to show its columns, and at whatever you
 left it thereafter.
 
+## Installing a batch
+
+For each mod it installs, MO2 asks for a name and then, when the mod already exists, whether to merge,
+replace or rename. The install confirmation has a drop-down for each question that answers it for the
+whole batch. Every batch starts with both on **Ask for each mod**.
+
+**Mod name**
+
+| Choice | What happens |
+| --- | --- |
+| **Ask for each mod** | MO2's *Quick Install* window opens every time, as usual |
+| **Keep every mod's current name** | That window is accepted for you, with the name the mod has now |
+
+**If the mod already exists**
+
+| Choice | What happens |
+| --- | --- |
+| **Ask for each mod** | MO2 asks every time, as usual |
+| **Merge all** | New files go over the old ones. Files the update no longer ships stay behind |
+| **Replace all** | The mod's folder is emptied first, including files you added yourself |
+
+- MO2's **Keep Backup** tick is left as you last set it.
+- FOMOD and other installers with choices to make still open, whatever is picked here.
+- If you change a mod's name in its installer, MO2 asks about that one. Its window does not say which
+  mod it is about, so the batch answer is only given when the name is unchanged.
+
 ## How it reads your Nexus login
 
 MO2 stores your credentials in the Windows Credential Manager, and the plugin reads them, so there

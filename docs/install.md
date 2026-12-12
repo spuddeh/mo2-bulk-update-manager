@@ -8,7 +8,9 @@
   2.5.2 has one limit. Its download call always uses the Nexus page of the game the instance
   manages, so a mod from another game's page (a Skyrim LE mod in a Skyrim SE instance, say) cannot
   be downloaded from the window. The window lists those as not started; use **Open on Nexus** and
-  click **Mod Manager Download** there. 2.5.3 downloads them directly.
+  click **Mod Manager Download** there. The same goes for every mod in a Tale of Two Wastelands,
+  Skyrim VR or Fallout 4 VR instance, because MO2 has no Nexus page on record for those games.
+  2.5.3 downloads all of them directly.
 - A Nexus account signed in to MO2, under **Settings > Nexus**.
 - Windows, because credentials come from the Windows Credential Manager.
 

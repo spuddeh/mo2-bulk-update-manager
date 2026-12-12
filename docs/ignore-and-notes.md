@@ -96,8 +96,19 @@ shows as **✎ on 2.0** rather than plain `✎`, because *"needs another mod I d
 statement about 2.0 and says nothing about the 2.1 that replaced it. Re-saving the note re-dates it.
 
 Notes are stored as plugin settings on the mod, which MO2 keeps in that mod's own `meta.ini` under
-`[Plugins]` and writes itself. Same mechanism as the ignore override, and for the same reason. MO2's
-own *Notes* field is not used, because the bindings expose `notes()` with no setter.
+`[Plugins]` and writes itself. Same mechanism as the ignore override, and for the same reason. They
+are not written to MO2's own notes, because the bindings expose `comments()` and `notes()` with no
+setter.
+
+### MO2's own notes
+
+MO2 keeps two notes on a mod: the one-line text in its *Notes* column, and the longer text on the
+mod's *Notes* tab. **MO2 notes** shows them the way MO2's own mod list does: the short one as text, and
+MO2's note icon when there is a long one. Hover to read both. Mods with no Nexus id are not listed in
+this window, so notes on those do not appear.
+
+The filter searches both, and both are written out on the **Details** tab and after `MO2:` in the
+confirmation dialog. They are read-only here.
 
 If you go looking for one in a `meta.ini`, MO2 percent-escapes the plugin name:
 

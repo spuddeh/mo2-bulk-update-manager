@@ -33,6 +33,7 @@ from mo2_bulk_update_manager.scanner import (  # noqa: E402
     clear_ignored_version,
     is_ignored,
     page_ahead_of,
+    plain_text,
     read_overrides,
 )
 
@@ -60,6 +61,7 @@ class FakeEntry:
         row_label="",
         nexus_name="",
         status="update",
+        mo2_note="",
     ):
         self.status = status
         self.ignored_version = ignored
@@ -71,6 +73,7 @@ class FakeEntry:
         self.display_name = name
         self.row_label = row_label
         self.nexus_name = nexus_name
+        self.mo2_note = mo2_note
 
 
 # -- clear_ignored_version -------------------------------------------------
@@ -520,6 +523,113 @@ check(
         for w, h in ((1366, 728), (1920, 1040), (2560, 1400), (3840, 2120))
     ),
 )
+
+# -- MO2's own notes --------------------------------------------------------
+
+print("MO2 notes")
+both = FakeEntry(note="needs CET", mo2_note="match vr")
+check("a confirmation shows both notes, told apart",
+      dialog._note_line(both) == f"{dialog._NOTE_MARK} needs CET   MO2: match vr",
+      dialog._note_line(both))
+check("and only MO2's when that is all there is",
+      dialog._note_line(FakeEntry(mo2_note="match vr")) == "MO2: match vr")
+check("the filter searches them", dialog._matches(both, ["match", "vr"]))
+check("short and long note share one line",
+      dialog._note_line(FakeEntry(mo2_note="short\nlong")) == "MO2: short | long")
+# As MO2 2.5.2 stores it, stylesheet and all.
+RICH = (
+    '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.0//EN" "http://www.w3.org/TR/REC-html40/strict.dtd">\n'
+    '<html><head><meta name="qrichtext" content="1" /><style type="text/css">\n'
+    'p, li { white-space: pre-wrap; }\n</style></head><body style=" font-size:9pt;">\n'
+    '<p style=" margin-top:0px;">And there is <b>even more</b> notes here</p>\n'
+    '<p>Fish &amp; chips<br />1 &lt; 2</p></body></html>'
+)
+check("rich text comes out as plain lines",
+      plain_text(RICH) == "And there is even more notes here\nFish & chips\n1 < 2",
+      plain_text(RICH))
+check("no note at all", plain_text("") == "" and plain_text(None) == "")
+
+
+# -- which Nexus page MO2 2.5.2 would ask -----------------------------------
+#
+# 2.5.2 builds its request from the managed game's gameNexusName(). The TTW,
+# Skyrim VR and Fallout 4 VR plugins return an empty one, though their mods
+# resolve to a real domain.
+
+print("_start_nexus_download on 2.5.2")
+
+
+class OldManager:
+    def __init__(self):
+        self.started = []
+
+    def startDownloadNexusFile(self, mod_id, file_id):
+        self.started.append((mod_id, file_id))
+        return 0
+
+
+class NewManager(OldManager):
+    def startDownloadNexusFileForGame(self, domain, mod_id, file_id):
+        self.started.append((domain, mod_id, file_id))
+        return 7
+
+
+class Organizer:
+    def __init__(self, short_name, nexus_name):
+        self._names = short_name, nexus_name
+
+    def managedGame(self):
+        outer = self
+
+        class Game:
+            def gameShortName(self):
+                return outer._names[0]
+
+            def gameNexusName(self):
+                return outer._names[1]
+
+        return Game()
+
+
+def start(organizer, manager, domain):
+    try:
+        return dialog._start_nexus_download(organizer, manager, domain, 71112, 5)
+    except dialog._OtherGameDownload:
+        return "refused"
+
+
+ttw, new_vegas = Organizer("TTW", ""), Organizer("FalloutNV", "newvegas")
+old = OldManager()
+check("TTW is refused rather than sent to /games//mods",
+      start(ttw, old, "newvegas") == "refused" and not old.started, old.started)
+check("New Vegas itself still downloads",
+      start(new_vegas, old, "newvegas") is None and old.started == [(71112, 5)], old.started)
+check("case does not matter", start(Organizer("Oblivion", "Oblivion"), OldManager(), "oblivion") is None)
+check("another game's page is still refused", start(new_vegas, OldManager(), "fallout3") == "refused")
+new = NewManager()
+check("2.5.3 downloads for TTW",
+      start(ttw, new, "newvegas") == 7 and new.started == [("newvegas", 71112, 5)], new.started)
+
+
+# -- answering MO2's "Mod Exists" window ------------------------------------
+
+print("InstallAnswers")
+check("ask never answers", dialog.InstallAnswers("ask", mod_name="A").take_overwrite() == "")
+check("merge", dialog.InstallAnswers("merge", mod_name="A").take_overwrite() == "mergeBtn")
+answer = dialog.InstallAnswers("replace", mod_name="A")
+check("answers once per install", (answer.take_overwrite(), answer.take_overwrite()) == ("replaceBtn", ""))
+answer = dialog.InstallAnswers("replace", mod_name="A")
+answer.saw_name("B")
+check("not for a mod renamed in the installer", answer.take_overwrite() == "")
+answer = dialog.InstallAnswers("replace", mod_name="A")
+answer.saw_name("B")
+answer.saw_name("A")
+check("renamed and then named back", answer.take_overwrite() == "replaceBtn")
+check("the name is left to the user by default",
+      dialog.InstallAnswers("merge", mod_name="A").take_name() == "")
+answer = dialog.InstallAnswers("ask", True, "A")
+check("kept once", (answer.take_name(), answer.take_name()) == ("A", ""))
+
 
 print("parse_geometry")
 check("round trips", dialog.parse_geometry("100,50,1600,1000") == (100, 50, 1600, 1000))

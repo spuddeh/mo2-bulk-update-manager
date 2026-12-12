@@ -48,6 +48,13 @@ To update the plugin, delete the old folder and drop the new one in its place. S
 4. Tick what you want, then hit **Download selected** or **Install selected**.
 5. Rows update themselves as the downloads finish. No rescan needed.
 
+**Select several rows with Ctrl or Shift** to handle them together. Click one checkbox to tick them
+all, or right-click to download, install or open the lot.
+
+When you install, two drop-downs answer MO2's own questions for the whole batch: **Mod name**, and
+**If the mod already exists** for merge or replace. Both start on **Ask for each mod**. See
+[Installing a batch](docs/settings.md#installing-a-batch).
+
 **Right-click a row** to handle one mod on its own: download it, install it, open its Nexus page,
 leave a note, or change MO2's ignore flag. **Right-click in the Files tab** to do the same for one
 exact file.
@@ -117,7 +124,7 @@ to take suggestions and I would rather hear about a habit I did not think of.
 | [Ignore overrides and notes](docs/ignore-and-notes.md) | Overruling MO2's *Ignore update*, and recording why you left a mod alone |
 | [Free accounts](docs/free-accounts.md) | What changes without Premium, and why. **Untested, read before relying on it** |
 | [Releasing](RELEASING.md) | How a release reaches GitHub and Nexus |
-| [Development](docs/development.md) | The three offline harnesses and what each cannot see |
+| [Development](docs/development.md) | The four offline harnesses and what each cannot see |
 
 ## How it was built
 
