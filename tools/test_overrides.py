@@ -631,6 +631,90 @@ answer = dialog.InstallAnswers("ask", True, "A")
 check("kept once", (answer.take_name(), answer.take_name()) == ("A", ""))
 
 
+print("sorting")
+check("name by default", dialog.parse_sort("") == (dialog.COL_NAME, False))
+check("MO2 handing back None", dialog.parse_sort(None) == (dialog.COL_NAME, False))
+check("priority", dialog.parse_sort("priority") == (dialog.COL_PRIORITY, False))
+check("descending", dialog.parse_sort("Priority Descending") == (dialog.COL_PRIORITY, True))
+check("desc for short", dialog.parse_sort("latest desc") == (dialog.COL_LATEST, True))
+check("an unknown word falls back to name", dialog.parse_sort("size") == (dialog.COL_NAME, False))
+
+
+class SortEntry:
+    def __init__(self, name, priority, installed="", latest=""):
+        self.display_name = name
+        self.priority = priority
+        self.installed_version = installed
+        self.latest_version = latest
+        self.row_label = ""
+        self.mo2_comment = ""
+
+
+low, high = SortEntry("Zeta", 2, "1.10"), SortEntry("alpha", 10, "1.9")
+check("priority is numeric, not text",
+      dialog.sort_key(low, dialog.COL_PRIORITY) < dialog.sort_key(high, dialog.COL_PRIORITY))
+check("name ignores case",
+      dialog.sort_key(high, dialog.COL_NAME) < dialog.sort_key(low, dialog.COL_NAME))
+check("versions compare as numbers, 1.9 before 1.10",
+      dialog.sort_key(high, dialog.COL_INSTALLED) < dialog.sort_key(low, dialog.COL_INSTALLED))
+
+
+print("which chains a scan fetches")
+from mo2_bulk_update_manager import updater  # noqa: E402
+from mo2_bulk_update_manager.cache import ScanCache  # noqa: E402
+
+check("GraphQL time", updater._epoch("2026-08-25T01:21:47Z") == 1787620907)
+check("unreadable time", updater._epoch("yesterday") == 0 and updater._epoch(None) == 0)
+
+
+class ChainEntry:
+    def __init__(self, mod_id, chain):
+        self.domain, self.mod_id, self.chain_id = "game", mod_id, chain
+        self.key = ("game", mod_id)
+
+
+def wanted(activity, checked, changed=(), recheck=30, now=2_000_000_000):
+    with tempfile.TemporaryDirectory() as folder:
+        cache = ScanCache(folder)
+        scan = updater.UpdateScan(None, cache)
+        for chain, when in checked.items():
+            cache.put_chain(chain, [{"id": 1}])
+            cache._chains[chain]["checked"] = when
+        scan._by_key = {}
+        for mod_id in set(activity) | {int(c) for c in checked}:
+            scan._by_key[("game", mod_id)] = [ChainEntry(mod_id, str(mod_id))]
+        scan._live = set(scan._by_key)
+        scan._activity = {("game", m): (t, "") for m, t in activity.items()}
+        scan._changed = {"game": set(changed)}
+        scan._recheck_days = recheck
+        scan._chain_wanted = {}
+        scan._classify = lambda: None
+        scan._client = type("C", (), {"chain_versions": lambda *_: None})()
+        real = updater.time.time
+        updater.time.time = lambda: now
+        try:
+            scan._begin_chains()
+        finally:
+            updater.time.time = real
+        return sorted(scan._chain_wanted)
+
+
+day = 86400
+now = 2_000_000_000
+check("a page changed since its chain was fetched is fetched",
+      wanted({1: now - day}, {"1": now - 2 * day}) == ["1"])
+check("an unchanged page is not, whatever the change feed says",
+      wanted({1: now - 3 * day}, {"1": now - 2 * day}, changed={1}) == [])
+check("clock slack errs towards fetching",
+      wanted({1: now - 2 * day - 60}, {"1": now - 2 * day}) == ["1"])
+check("a page GraphQL did not answer falls back to the feed",
+      wanted({}, {"1": now - 2 * day}, changed={1}) == ["1"])
+old = {str(m): now - 40 * day - m for m in range(1, 121)}
+picked = wanted({m: now - 50 * day for m in range(1, 121)}, old)
+check("stale chains are capped per scan", len(picked) == updater._STALE_PER_SCAN, len(picked))
+check("oldest first", picked == sorted(str(m) for m in range(71, 121)), picked[:3])
+
+
 print("parse_geometry")
 check("round trips", dialog.parse_geometry("100,50,1600,1000") == (100, 50, 1600, 1000))
 check("a negative x on a left-hand monitor survives",

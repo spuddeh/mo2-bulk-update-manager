@@ -20,19 +20,22 @@ mods get their own row and their own answer.
 
 ## What a scan actually asks for
 
-Four kinds of call, none of them per-mod in the normal case:
+Five kinds of call, none of them per-mod in the normal case:
 
-1. **Status for every page**, batched up to 2000 at a time. This is what flags a page as removed,
+1. **When each page last changed**, from Nexus's GraphQL API, 80 pages a request. These go without
+   credentials and do not count against your allowance.
+2. **Status for every page**, batched up to 2000 at a time. This is what flags a page as removed,
    hidden or under moderation.
-2. **Installed file ids resolved to their chain**, batched. The v3 `game_scoped_id` *is* the legacy
+3. **Installed file ids resolved to their chain**, batched. The v3 `game_scoped_id` *is* the legacy
    file id, which is what MO2 records in a mod's `meta.ini` under `[installedFiles]`, so this is
    exact whenever it is present.
-3. **A page's chains**, only for mods where step 2 had nothing to resolve.
-4. **Each chain's versions**, cached on disk and re-fetched only when Nexus reports the mod as
-   changed or the cached copy is older than `recheck_days`.
+4. **A page's chains**, only for mods where step 3 had nothing to resolve.
+5. **Each chain's versions**, cached on disk. A chain is re-fetched when its page changed after
+   the chain was cached. Up to 50 chains older than `recheck_days` are also re-fetched. A page
+   GraphQL does not answer for falls back to Nexus's list of mods changed in the last month.
 
-**Rescan** asks Nexus what changed in each game since your last scan and checks only those mods,
-plus a rotating slice of the oldest cached results so delistings still surface. **Deep scan** checks
+**Rescan** checks only the pages that changed since their chains were cached. How long ago your
+last scan was does not matter. It also re-checks a slice of the oldest cached chains. **Deep scan** checks
 every mod individually: slower and far more requests, but the only way to catch a mod pulled from
 Nexus long before your last scan.
 
@@ -131,7 +134,7 @@ offer the wrong download, so it does not guess.
 
 ## Archives you already have
 
-MO2's downloads folder is indexed by `(mod id, file id)`, which is exactly what a Nexus file record
+MO2's downloads folder is indexed by `(mod id, file id)`, which is what a Nexus file record
 carries, so the plugin always knows whether the file it is about to fetch is already on disk.
 
 **The right-click menu says so before you click.** With an archive present it offers *Install
@@ -153,6 +156,10 @@ cannot see. The window also remembers the file id it asked MO2 to install, so th
 does not lose the race against MO2's own `meta.ini` write.
 
 ## What the columns show
+
+**Priority** is the mod's place in MO2's own mod list for the current profile. Click any heading to
+sort by it; rows sort inside their group, and the groups keep their order. `default_sort` in the
+settings picks the starting order.
 
 The **File** column shows the chain's name whenever it differs from the MO2 mod name. In the Files
 tab, `•` marks the file you currently have and `✓` marks the one that will be downloaded.

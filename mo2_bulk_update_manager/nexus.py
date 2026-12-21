@@ -59,6 +59,20 @@ API_V3 = "https://api.nexusmods.com/v3"
 # Both batch endpoints cap at 2000 ids per request.
 BATCH_LIMIT = 2000
 
+# The v2 GraphQL API answers mod queries without credentials, so a request
+# there costs nothing from the account's hourly or daily allowance. It is used
+# for one thing: when each page last changed, which the v3 batch does not
+# carry. A query asking for more than 80 mods comes back with the first 80
+# (measured, 2026-12-21), so ids go in chunks of that size.
+API_GRAPHQL = "https://api.nexusmods.com/v2/graphql"
+ACTIVITY_LIMIT = 80
+
+_ACTIVITY_QUERY = (
+    "query($ids: [CompositeDomainWithIdInput!]!, $count: Int!) {"
+    " legacyModsByDomain(ids: $ids, count: $count) {"
+    " nodes { modId updatedAt version } } }"
+)
+
 
 def composite_uid(game_id: int, legacy_id: int) -> str:
     """The v3 id for a mod or file version, from its game and legacy id."""
@@ -111,14 +125,16 @@ MAX_RETRIES = 2
 
 
 class _Pending:
-    __slots__ = ("url", "callback", "tag", "payload", "attempts")
+    __slots__ = ("url", "callback", "tag", "payload", "attempts", "anonymous")
 
-    def __init__(self, url, callback, tag, payload=None):
+    def __init__(self, url, callback, tag, payload=None, anonymous=False):
         self.url = url
         self.callback = callback
         self.tag = tag
         self.payload = payload  # set for the v3 batch endpoints, which are POSTs
         self.attempts = 0
+        # Sent without credentials, so it is not charged to the account.
+        self.anonymous = anonymous
 
 
 class NexusClient(QObject):
@@ -127,7 +143,10 @@ class NexusClient(QObject):
     rateLimitChanged = pyqtSignal(object, object)  # hourly remaining, daily remaining
     queueChanged = pyqtSignal(int, int)  # completed, total
 
-    MAX_CONCURRENT = 4
+    # Nexus meters requests by the hour and the day, not by how many are open
+    # at once. Most of a first scan is several hundred chain fetches of about
+    # 0.35 s each, so the number in flight sets how long it takes.
+    MAX_CONCURRENT = 8
 
     def __init__(self, auth, app_version: str = "", parent=None):
         super().__init__(parent)
@@ -233,6 +252,26 @@ class NexusClient(QObject):
             ("changelogs", domain, mod_id),
         )
 
+    def page_activity(self, domain: str, mod_ids: list, callback) -> None:
+        """When each page last changed, and the version it advertises.
+
+        Up to ACTIVITY_LIMIT mods per call, over the v2 GraphQL API, without
+        credentials. `updatedAt` moves whenever a file is uploaded: it was at
+        or after v1's `latest_file_update` for all 186 Cyberpunk mods the
+        change feed reported over one week.
+        """
+        ids = [{"gameDomain": domain.lower(), "modId": int(m)} for m in mod_ids]
+        self._enqueue(
+            API_GRAPHQL,
+            callback,
+            ("activity", domain, len(ids)),
+            payload={
+                "query": _ACTIVITY_QUERY,
+                "variables": {"ids": ids, "count": len(ids)},
+            },
+            anonymous=True,
+        )
+
     # -- v3 endpoints ------------------------------------------------------
 
     def game_id(self, domain: str, sample_mod_id: int, callback) -> None:
@@ -291,11 +330,11 @@ class NexusClient(QObject):
 
     # -- plumbing ----------------------------------------------------------
 
-    def _enqueue(self, url: str, callback, tag, payload=None) -> None:
+    def _enqueue(self, url: str, callback, tag, payload=None, anonymous=False) -> None:
         if self._cancelled:
             return
         self._issued += 1
-        self._queue.append(_Pending(url, callback, tag, payload))
+        self._queue.append(_Pending(url, callback, tag, payload, anonymous))
         self.queueChanged.emit(self._completed, self._issued)
         self._pump()
 
@@ -347,7 +386,8 @@ class NexusClient(QObject):
             b"User-Agent",
             f"MO2-BulkUpdateManager/{VERSION} (MO2 {self._app_version})".encode("utf-8"),
         )
-        self._auth.apply_to(request.setRawHeader)
+        if not item.anonymous:
+            self._auth.apply_to(request.setRawHeader)
 
         if item.payload is None:
             reply = self._nam.get(request)

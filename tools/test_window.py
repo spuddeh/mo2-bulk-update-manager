@@ -330,26 +330,59 @@ check("a row outside the selection gets its own menu", "Open on Nexus" in texts,
 check("and becomes the selection", selected(window) == ["Delta"], selected(window))
 
 print("MO2 notes")
-check("the note is in its own column", row(window, "Echo").text(5) == "match vr",
-      row(window, "Echo").text(5))
-tip = row(window, "Echo").toolTip(5)
+check("the note is in its own column", row(window, "Echo").text(dialog.COL_MO2_NOTES) == "match vr",
+      row(window, "Echo").text(dialog.COL_MO2_NOTES))
+tip = row(window, "Echo").toolTip(dialog.COL_MO2_NOTES)
 check("hovering shows both, the long one formatted",
       tip == "<p><i>match vr</i></p><html><body><p>long text</p></body></html>", tip)
-check("no icon outside MO2, where the resource is missing", row(window, "Echo").icon(5).isNull())
+check("no icon outside MO2, where the resource is missing",
+      row(window, "Echo").icon(dialog.COL_MO2_NOTES).isNull())
 with tempfile.TemporaryDirectory() as folder:
     dialog._MO2_NOTE_ICON = os.path.join(folder, "note.png")
     picture = QPixmap(16, 16)
     picture.fill()
     picture.save(dialog._MO2_NOTE_ICON)
     window._populate(entries)
-check("the icon marks a mod with a long note", not row(window, "Echo").icon(5).isNull())
-check("and no other", row(window, "Alpha").icon(5).isNull())
+check("the icon marks a mod with a long note",
+      not row(window, "Echo").icon(dialog.COL_MO2_NOTES).isNull())
+check("and no other", row(window, "Alpha").icon(dialog.COL_MO2_NOTES).isNull())
 window._filter_box.setText("match long")
 check("the filter finds it", row(window, "Echo").parent().isHidden() is False
       and row(window, "Alpha").isHidden())
 window._filter_box.setText("")
 window._populate(entries[:4])
-check("the column stays when no mod has one", not window._tree.isColumnHidden(5))
+check("the column stays when no mod has one", not window._tree.isColumnHidden(dialog.COL_MO2_NOTES))
+
+print("sorting")
+
+
+def order(window, group=0):
+    parent = window._tree.topLevelItem(group)
+    return [parent.child(j).text(0) for j in range(parent.childCount())]
+
+
+def groups(window):
+    tree = window._tree
+    return [tree.topLevelItem(i).data(0, dialog._GROUP_ROLE)[0]
+            for i in range(tree.topLevelItemCount())]
+
+
+for rank, made in enumerate(reversed(entries)):
+    made.priority = rank
+window._populate(entries)
+before = groups(window)
+check("opens sorted by name", order(window) == sorted(order(window), key=str.lower), order(window))
+window._tree.sortByColumn(dialog.COL_PRIORITY, Qt.SortOrder.AscendingOrder)
+by_priority = [e.display_name for e in sorted(entries, key=lambda e: e.priority)
+               if e.status == ModEntry.UPDATE]
+check("priority sorts inside the group", order(window) == by_priority, order(window))
+check("the priority shows", row(window, by_priority[0]).text(dialog.COL_PRIORITY) == "1",
+      row(window, by_priority[0]).text(dialog.COL_PRIORITY))
+window._tree.sortByColumn(dialog.COL_PRIORITY, Qt.SortOrder.DescendingOrder)
+check("descending reverses it", order(window) == by_priority[::-1], order(window))
+check("groups keep their order either way", groups(window) == before, groups(window))
+window._populate(entries)
+check("a rebuild keeps the chosen sort", order(window) == by_priority[::-1], order(window))
 
 
 class ModExists(QDialog):
@@ -471,6 +504,14 @@ check("a different suggested name is put back",
       names_seen == [(True, "Alpha"), (True, "Bravo")], names_seen)
 got = run_installs("merge", name_choice="keep", window="FomodInstallerDialog")
 check("a FOMOD is never answered", names_seen == [(False, "Alpha"), (False, "Bravo")], names_seen)
+got = run_installs("replace", typed="Suggested From Archive", name_choice="keep",
+                   window="FomodInstallerDialog")
+check("but its name is filled with the mod's own",
+      names_seen == [(False, "Alpha"), (False, "Bravo")], names_seen)
+check("so Replace all answers Mod Exists after it", got == ["replaceBtn", "replaceBtn"], got)
+got = run_installs("replace", typed="Suggested From Archive", window="FomodInstallerDialog")
+check("without Keep name, a FOMOD's own suggestion is left alone",
+      names_seen == [(False, "Suggested From Archive")] * 2 and got == ["", ""], (names_seen, got))
 got = run_installs("replace")
 check("Replace all", got == ["replaceBtn", "replaceBtn"], got)
 got = run_installs("replace", typed="Some Other Mod")

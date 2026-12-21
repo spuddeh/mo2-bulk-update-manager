@@ -13,7 +13,10 @@ The shape of a scan:
 1. **Game ids.** Every v3 id is ``game_id << 32 | legacy_id``, computed
    locally. One request per game ever, then it is cached.
 2. **What changed.** v1 ``mods/updated`` -- one request per game, and v3 has
-   no equivalent, so this stays where it is.
+   no equivalent. Then each page's ``updatedAt`` from the v2 GraphQL API,
+   80 pages per request and none of them charged to the account, which
+   decides per chain whether the cached copy is still good. The feed and
+   ``recheck_days`` are the fallback for any page GraphQL does not answer.
 3. **Status for the whole modlist.** ``POST /v3/mods/batch``, 2000 mods per
    request. A mod that is hidden, moderated or removed contributes no row, so
    delisting is now checked for *every* mod on *every* scan rather than a
@@ -22,7 +25,8 @@ The shape of a scan:
    2000 per request, giving the chain and position of what you have. The
    answer never changes for a given file, so it is cached forever.
 5. **What is newest in those chains.** ``GET /v3/mod-files/{id}/versions``,
-   one per chain, and only for chains whose mod actually changed.
+   one per chain, and only for chains whose page changed since they were
+   fetched, plus at most ``_STALE_PER_SCAN`` past ``recheck_days``.
 
 Steps 3 and 4 cost one request each for a thousand-mod profile. Step 5 is the
 only part that scales with the modlist, and only with the part of it that
@@ -32,6 +36,7 @@ moved.
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from typing import Optional
 
 try:
@@ -42,7 +47,7 @@ except ImportError:
 
 from .downloads import find as find_download
 from .log import get_logger, tag
-from .nexus import BATCH_LIMIT, composite_uid
+from .nexus import ACTIVITY_LIMIT, BATCH_LIMIT, composite_uid
 from .scanner import (
     ModEntry,
     as_file_record,
@@ -70,12 +75,33 @@ _HIDDEN_STATUSES = {"hidden", "under_moderation", "not_published", "publish_with
 # change feed did not mention.
 _CHAIN_TTL_DAYS = 30
 
+# Chains re-fetched only for being older than the TTL, at most this many per
+# scan, oldest first. A page's `updatedAt` already says when a chain needs
+# fetching, so the TTL is a safety net. Uncapped, every chain fetched by one
+# scan expires on the same day and the next scan fetches all of them again:
+# 927 requests and 85 seconds on a 939-page profile.
+_STALE_PER_SCAN = 50
+
+# Allowance for the difference between Nexus's clock and this machine's when
+# comparing a page's `updatedAt` with when its chain was fetched. Erring early
+# costs one extra fetch; erring late would miss an update.
+_CLOCK_SLACK_SECONDS = 600
+
 _log = get_logger("scan")
 
 
 def _chunks(items: list, size: int = BATCH_LIMIT):
     for start in range(0, len(items), size):
         yield items[start : start + size]
+
+
+def _epoch(stamp) -> int:
+    """An ISO 8601 UTC time such as `2026-08-25T01:21:47Z` as epoch seconds, 0 if unreadable."""
+    try:
+        parsed = datetime.strptime(str(stamp or ""), "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return 0
+    return int(parsed.replace(tzinfo=timezone.utc).timestamp())
 
 
 def note_download(entry: ModEntry, downloads: dict) -> None:
@@ -141,6 +167,8 @@ class UpdateScan(QObject):
         self._done = 0
         self._total = 0
         self._chain_wanted: dict[str, list] = {}
+        # (domain, mod_id) -> (updated_at epoch, page version), from GraphQL.
+        self._activity: dict = {}
         self.user: dict = {}
 
     # -- entry point -------------------------------------------------------
@@ -160,6 +188,7 @@ class UpdateScan(QObject):
         self._by_key = {}
         self._changed = {}
         self._chain_wanted = {}
+        self._activity = {}
         for entry in entries:
             self._by_key.setdefault(entry.key, []).append(entry)
         self._domains = sorted({entry.domain for entry in entries})
@@ -230,7 +259,7 @@ class UpdateScan(QObject):
             for domain in self._domains:
                 self._changed[domain] = None  # None means "everything"
                 self._cache.mark_scan(domain)
-            self._begin_status()
+            self._begin_activity()
             return
 
         self._pending = len(self._domains)
@@ -279,6 +308,65 @@ class UpdateScan(QObject):
     def _feed_done(self) -> None:
         self._pending -= 1
         if self._pending <= 0:
+            self._begin_activity()
+
+    # -- phase 2b: when each page last changed ------------------------------
+
+    def _begin_activity(self) -> None:
+        """Ask GraphQL when each page last changed. Costs no API allowance.
+
+        A deep scan fetches every chain anyway, so it skips this. A page with
+        no answer here falls back to the change feed and the TTL.
+        """
+        if self._deep:
+            self._begin_status()
+            return
+
+        batches = []
+        for domain in self._domains:
+            ids = sorted(key[1] for key in self._by_key if key[0] == domain)
+            for chunk in _chunks(ids, ACTIVITY_LIMIT):
+                batches.append((domain, chunk))
+        if not batches:
+            self._begin_status()
+            return
+
+        self.progress.emit("Asking Nexus when each page last changed...", 0, 0)
+        self._pending = len(batches)
+        for domain, chunk in batches:
+            self._client.page_activity(domain, chunk, self._on_activity)
+
+    def _on_activity(self, response) -> None:
+        _, domain, _ = response.tag
+        body = response.data or {}
+        if response.ok and not body.get("errors"):
+            nodes = (
+                ((body.get("data") or {}).get("legacyModsByDomain") or {}).get("nodes")
+                or []
+            )
+            for node in nodes:
+                stamp = _epoch(node.get("updatedAt"))
+                try:
+                    mod_id = int(node.get("modId") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if stamp and mod_id:
+                    self._activity[(domain, mod_id)] = (
+                        stamp,
+                        str(node.get("version") or ""),
+                    )
+        else:
+            detail = response.error or str(body.get("errors"))[:200]
+            _log.warning(tag(f"Page activity lookup failed for {domain}: {detail}"))
+
+        self._pending -= 1
+        if self._pending <= 0:
+            _log.info(
+                tag(
+                    f"Nexus reported when {len(self._activity)} of "
+                    f"{len(self._by_key)} page(s) last changed"
+                )
+            )
             self._begin_status()
 
     # -- phase 3: status for every mod -------------------------------------
@@ -516,16 +604,43 @@ class UpdateScan(QObject):
     # -- phase 5: what is newest in each chain -----------------------------
 
     def _begin_chains(self) -> None:
+        stale: dict[str, list] = {}
         for key in self._live:
             domain, mod_id = key
             changed = self._changed.get(domain)
+            activity = self._activity.get(key)
             for entry in self._by_key[key]:
-                if not entry.chain_id:
+                chain = entry.chain_id
+                if not chain:
                     continue
-                stale = self._cache.chain_age_days(entry.chain_id) >= self._recheck_days
-                touched = changed is None or mod_id in changed
-                if touched or stale or self._cache.get_chain(entry.chain_id) is None:
-                    self._chain_wanted.setdefault(entry.chain_id, []).append(entry)
+                if self._cache.get_chain(chain) is None:
+                    wanted = True
+                elif activity is not None:
+                    # The page itself says whether anything moved since the
+                    # chain was fetched, which settles it for this chain.
+                    fetched = self._cache.chain_checked(chain)
+                    wanted = activity[0] >= fetched - _CLOCK_SLACK_SECONDS
+                else:
+                    wanted = changed is None or mod_id in changed
+                if wanted:
+                    self._chain_wanted.setdefault(chain, []).append(entry)
+                elif self._cache.chain_age_days(chain) >= self._recheck_days:
+                    stale.setdefault(chain, []).append(entry)
+
+        # Oldest first, so successive scans work through the whole cache.
+        refresh = sorted(
+            (c for c in stale if c not in self._chain_wanted),
+            key=self._cache.chain_checked,
+        )[:_STALE_PER_SCAN]
+        for chain in refresh:
+            self._chain_wanted[chain] = stale[chain]
+        if len(stale) > len(refresh):
+            _log.info(
+                tag(
+                    f"{len(stale)} cached chain(s) are past recheck_days; "
+                    f"re-checking the oldest {len(refresh)} this scan"
+                )
+            )
 
         self._total = len(self._chain_wanted)
         self._done = 0
@@ -593,13 +708,20 @@ class UpdateScan(QObject):
                 f"chain; asking {len(pages)} page(s) for their own version"
             )
         )
-        # Two requests per page: its version, which decides whether this is an
-        # update, and its file list, which names the candidate when the version
-        # cannot decide. Still only for pages that dead-ended.
+        # Up to two requests per page: its version, which decides whether this
+        # is an update, and its file list, which names the candidate when the
+        # version cannot decide. Still only for pages that dead-ended.
         self._page_versions: dict = {}
-        self._pending = len(pages) * 2
-        for (domain, mod_id) in list(pages):
+        # The page version is usually known already from the activity lookup,
+        # which saves the v1 request for it.
+        asks = [key for key in pages if not (self._activity.get(key) or ("", ""))[1]]
+        for key in pages:
+            if key not in asks:
+                self._page_versions[key] = self._activity[key][1]
+        self._pending = len(pages) + len(asks)
+        for (domain, mod_id) in asks:
             self._client.mod_info(domain, mod_id, self._on_page_version)
+        for (domain, mod_id) in list(pages):
             self._client.mod_files(domain, mod_id, self._on_page_files)
 
     def _on_page_version(self, response) -> None:

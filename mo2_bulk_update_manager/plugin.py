@@ -107,6 +107,14 @@ class BulkUpdateManagerPlugin(mobase.IPluginTool):
                 "auto",
             ),
             mobase.PluginSetting(
+                "default_sort",
+                "How the mod list is sorted inside each group when the window "
+                "opens: name, priority, file, installed or latest. Add "
+                "'descending' to reverse it, as in 'priority descending'. "
+                "Clicking a column heading re-sorts until the window closes",
+                "name",
+            ),
+            mobase.PluginSetting(
                 "show_up_to_date",
                 "List mods that are up to date",
                 True,

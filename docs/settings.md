@@ -6,11 +6,12 @@ Settings live in MO2 under **Settings > Plugins > MO2 Bulk Update Manager**.
 | --- | --- | --- |
 | `api_key` | *(empty)* | Fallback personal API key, used only if MO2's own login cannot be read |
 | `file_categories` | `MAIN,UPDATE,OPTIONAL,MISCELLANEOUS` | Categories to list in the Files tab. `OLD_VERSION` and `ARCHIVED` are hidden by default, since a long-running mod can carry sixty superseded uploads. The file you have and the one queued for download are always shown, whatever category they sit in |
-| `recheck_days` | `30` | Re-verify cached results older than this during a quick scan, so delistings surface over time |
+| `recheck_days` | `30` | Re-fetch an update chain cached longer than this even if its page has not changed. At most 50 per scan, oldest first, so they never all fall due at once |
 | `write_back_versions` | `true` | Record the newest version on the MO2 mod so the main modlist shows its update flag |
 | `check_disabled_mods` | `true` | Check mods disabled in the current profile. Turning this off shortens both the scan and the list |
 | `scan_on_open` | `true` | Scan as soon as the window opens. Turn it off to open without spending API requests, then press **Rescan** |
 | `hide_downloads_after_install` | `auto` | Hide a download once this window installs it. `auto` follows MO2's own setting; `always` and `never` override it |
+| `default_sort` | `name` | How each group is sorted when the window opens: `name`, `priority`, `file`, `installed` or `latest`. Add `descending` to reverse it, as in `priority descending`. Clicking a column heading re-sorts until the window closes |
 | `show_up_to_date` | `true` | List mods that are up to date |
 | `show_ignored` | `true` | List mods whose update you dismissed with MO2's *Ignore update* |
 
@@ -41,7 +42,10 @@ whole batch. Every batch starts with both on **Ask for each mod**.
 | **Replace all** | The mod's folder is emptied first, including files you added yourself |
 
 - MO2's **Keep Backup** tick is left as you last set it.
-- FOMOD and other installers with choices to make still open, whatever is picked here.
+- FOMOD and other installers with choices to make still open, whatever is picked here. With
+  **Keep every mod's current name**, their name box already holds the mod's current name, so the
+  *Mod Exists* window after them is answered too.
+- Each window MO2 opens during the batch is written to `mo_interface.log`, with what was answered.
 - If you change a mod's name in its installer, MO2 asks about that one. Its window does not say which
   mod it is about, so the batch answer is only given when the name is unchanged.
 

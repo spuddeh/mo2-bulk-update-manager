@@ -197,6 +197,11 @@ class ScanCache:
         record = self._chains.get(str(chain_id))
         return record.get("versions") if record else None
 
+    def chain_checked(self, chain_id) -> int:
+        """When a chain was last fetched, as epoch seconds; 0 if never."""
+        record = self._chains.get(str(chain_id))
+        return int(record.get("checked", 0)) if record else 0
+
     def chain_age_days(self, chain_id) -> float:
         record = self._chains.get(str(chain_id))
         if not record:

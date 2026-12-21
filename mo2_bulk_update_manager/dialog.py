@@ -172,6 +172,58 @@ _ENTRY_ROLE = Qt.ItemDataRole.UserRole
 # heading without re-deriving what the group is.
 _GROUP_ROLE = Qt.ItemDataRole.UserRole + 1
 
+# The mod list's columns, left to right.
+COL_NAME = 0
+COL_PRIORITY = 1
+COL_FILE = 2
+COL_INSTALLED = 3
+COL_LATEST = 4
+COL_NOTES = 5
+COL_MO2_NOTES = 6
+_COLUMN_TITLES = ("Mod", "Priority", "File", "Installed", "Latest", "Notes", "MO2 notes")
+
+# What the `default_sort` setting accepts, and the column each word sorts by.
+SORT_COLUMNS = {
+    "name": COL_NAME,
+    "priority": COL_PRIORITY,
+    "file": COL_FILE,
+    "installed": COL_INSTALLED,
+    "latest": COL_LATEST,
+}
+
+
+def parse_sort(text) -> tuple:
+    """Read the `default_sort` setting as `(column, descending)`.
+
+    One of the words in SORT_COLUMNS, optionally followed by "descending" (or
+    "desc"), as in "priority descending". Anything else sorts by name, A to Z.
+    """
+    words = str(text or "").lower().replace(",", " ").split()
+    if not words or words[0] not in SORT_COLUMNS:
+        return COL_NAME, False
+    return SORT_COLUMNS[words[0]], any(w in ("descending", "desc") for w in words[1:])
+
+
+def sort_key(entry, column: int) -> tuple:
+    """What a row sorts on in one column. Ties fall back to the mod name."""
+    name = (entry.display_name or "").lower()
+    if column == COL_PRIORITY:
+        primary = (int(entry.priority),)
+    elif column == COL_FILE:
+        primary = (entry.row_label.lower(),)
+    elif column == COL_INSTALLED:
+        primary = _version_key((entry.installed_version or "").lstrip("vV"))
+    elif column == COL_LATEST:
+        primary = _version_key((entry.latest_version or "").lstrip("vV"))
+    elif column == COL_NOTES:
+        primary = (_notes_cell(entry).lower(),)
+    elif column == COL_MO2_NOTES:
+        primary = ((entry.mo2_comment or "").lower(),)
+    else:
+        primary = ()
+    return (primary, name)
+
+
 _GROUPS = (
     (ModEntry.DOWNLOADING, "Downloading"),
     (ModEntry.DOWNLOADED, "Downloaded, waiting to be installed"),
@@ -186,6 +238,7 @@ _GROUPS = (
 )
 
 _GROUP_TITLES = dict(_GROUPS)
+_GROUP_RANK = {status: rank for rank, (status, _) in enumerate(_GROUPS)}
 
 # Groups whose rows get a checkbox, and what the checked rows are for.
 _DOWNLOADABLE = (ModEntry.UPDATE, ModEntry.SUPERSEDED)
@@ -356,6 +409,34 @@ _MANY_PAGES = 10
 # The columns every "which files" confirmation shows, so the download plan and
 # the free-account page list read as the same table.
 _FILE_HEADERS = ("Mod", "File", "Version", "Size", "Note")
+
+
+class _Row(QTreeWidgetItem):
+    """A row of the mod list that sorts inside its group.
+
+    Qt sorts every level of a tree, top-level items included. The groups keep
+    their fixed order whichever column and direction is chosen, so a group row
+    compares by its place in _GROUPS, flipped when sorting descending because
+    Qt then asks the question the other way round.
+    """
+
+    def __lt__(self, other):
+        tree = self.treeWidget()
+        column = tree.sortColumn() if tree is not None else COL_NAME
+        mine = self.data(0, _GROUP_ROLE)
+        theirs = other.data(0, _GROUP_ROLE)
+        if mine is not None and theirs is not None:
+            descending = (
+                tree is not None
+                and tree.header().sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+            )
+            a, b = _GROUP_RANK.get(mine[0], 0), _GROUP_RANK.get(theirs[0], 0)
+            return a > b if descending else a < b
+        left = self.data(0, _ENTRY_ROLE)
+        right = other.data(0, _ENTRY_ROLE)
+        if left is None or right is None:
+            return super().__lt__(other)
+        return sort_key(left, column) < sort_key(right, column)
 
 
 class ModTree(QTreeWidget):
@@ -583,6 +664,8 @@ class BulkUpdateManagerDialog(QDialog):
         # The installer window most recently brought to the front, so it is
         # raised once rather than on every tick. See _raise_installer_window.
         self._raised_window = None
+        # The installer window last written to the log. See _log_installer_window.
+        self._logged_window = None
         # What to answer MO2's own windows for the install in progress. See
         # _answer_installer.
         self._answers = InstallAnswers()
@@ -655,10 +738,19 @@ class BulkUpdateManagerDialog(QDialog):
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
         self._tree = ModTree()
-        self._tree.setColumnCount(6)
-        self._tree.setHeaderLabels(
-            ["Mod", "File", "Installed", "Latest", "Notes", "MO2 notes"]
+        self._tree.setColumnCount(len(_COLUMN_TITLES))
+        self._tree.setHeaderLabels(list(_COLUMN_TITLES))
+        self._tree.headerItem().setToolTip(
+            COL_PRIORITY, "Where the mod sits in MO2's mod list for this profile."
         )
+        # Clicking a heading sorts every group by that column until the window
+        # closes. The `default_sort` setting decides where it starts.
+        column, descending = parse_sort(self._setting("default_sort", "name"))
+        self._tree.header().setSortIndicator(
+            column,
+            Qt.SortOrder.DescendingOrder if descending else Qt.SortOrder.AscendingOrder,
+        )
+        self._tree.setSortingEnabled(True)
         self._tree.setRootIsDecorated(True)
         self._tree.setAlternatingRowColors(True)
         _make_scrollable(self._tree)
@@ -1281,6 +1373,24 @@ class BulkUpdateManagerDialog(QDialog):
             child.setSelected(True)
 
     def _populate_tree(self, entries: list) -> None:
+        # A sorted tree places each new row as it is added; sorting once at the
+        # end is much cheaper on a thousand rows.
+        self._tree.setSortingEnabled(False)
+        try:
+            self._fill_tree(entries)
+        finally:
+            self._tree.setSortingEnabled(True)
+
+        # Filtering only has work to do when a filter is on: every row here was
+        # just created, so none of them is hidden and every heading already
+        # carries its full count. Skipping it spares a thousand setHidden calls
+        # on each of the rebuilds that happen while downloads land.
+        if self._filter_terms:
+            self._apply_filter()  # ends by refitting the columns itself
+        else:
+            self._autofit_soon()
+
+    def _fill_tree(self, entries: list) -> None:
         self._tree.clear()
 
         theme = self._get_theme()
@@ -1303,8 +1413,9 @@ class BulkUpdateManagerDialog(QDialog):
             if not members:
                 continue
 
-            group = QTreeWidgetItem(
-                self._tree, [f"{title} ({len(members)})", "", "", "", "", ""]
+            group = _Row(
+                self._tree,
+                [f"{title} ({len(members)})"] + [""] * (len(_COLUMN_TITLES) - 1),
             )
             group.setFont(0, bold)
             group.setForeground(0, QBrush(theme.colour(status)))
@@ -1319,10 +1430,11 @@ class BulkUpdateManagerDialog(QDialog):
                 )
 
             for entry in members:
-                item = QTreeWidgetItem(
+                item = _Row(
                     group,
                     [
                         entry.display_name,
+                        str(entry.priority) if entry.priority >= 0 else "",
                         entry.row_label,
                         entry.installed_version or "-",
                         entry.latest_version or "-",
@@ -1334,32 +1446,23 @@ class BulkUpdateManagerDialog(QDialog):
                 if entry.note:
                     # The cell is shortened to keep the column narrow, so the
                     # whole note has to be reachable without opening a tab.
-                    item.setToolTip(4, entry.note)
+                    item.setToolTip(COL_NOTES, entry.note)
                 if entry.mo2_note:
-                    item.setToolTip(5, _mo2_tooltip(entry))
+                    item.setToolTip(COL_MO2_NOTES, _mo2_tooltip(entry))
                 if entry.mo2_notes_html:
                     if note_icon.availableSizes():
-                        item.setIcon(5, note_icon)
+                        item.setIcon(COL_MO2_NOTES, note_icon)
                     elif not entry.mo2_comment:
-                        item.setText(5, "(long note)")
+                        item.setText(COL_MO2_NOTES, "(long note)")
                 # The name keeps the theme's own text colour so it stays
                 # readable; the category shows as a mark beside it.
                 if status in _MARKED:
                     item.setIcon(0, theme.dot(status))
-                for column in (1, 4, 5):
+                for column in (COL_PRIORITY, COL_FILE, COL_NOTES, COL_MO2_NOTES):
                     item.setForeground(column, muted)
                 if status in _CHECKABLE:
                     item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                     item.setCheckState(0, Qt.CheckState.Unchecked)
-
-        # Filtering only has work to do when a filter is on: every row here was
-        # just created, so none of them is hidden and every heading already
-        # carries its full count. Skipping it spares a thousand setHidden calls
-        # on each of the rebuilds that happen while downloads land.
-        if self._filter_terms:
-            self._apply_filter()  # ends by refitting the columns itself
-        else:
-            self._autofit_soon()
 
     def _autofit_soon(self) -> None:
         """Size the columns now, and again once Qt has laid the tree out.
@@ -2376,7 +2479,7 @@ class BulkUpdateManagerDialog(QDialog):
                     "Answers MO2's 'Quick Install' window for every mod in this "
                     "list, keeping the name the mod has now.\n"
                     "A FOMOD or any other installer with choices to make still "
-                    "opens.",
+                    "opens, with that name already filled in.",
                     _NAME_OPTIONS,
                 ),
                 (
@@ -2920,13 +3023,17 @@ class BulkUpdateManagerDialog(QDialog):
                 if field is None:
                     return False
                 button = None
-                if window.objectName() == _QUICK_INSTALL_DIALOG:
-                    name = self._answers.take_name()
-                    if name:
-                        field.setCurrentText(name)
+                # Filled on every installer, so that Replace or Merge can answer
+                # the "Mod Exists" window that follows. Only Quick Install is
+                # pressed: the others hold choices that are the user's to make.
+                name = self._answers.take_name()
+                if name:
+                    field.setCurrentText(name)
+                    if window.objectName() == _QUICK_INSTALL_DIALOG:
                         button = window.findChild(QPushButton, _QUICK_INSTALL_BUTTON)
                 self._answers.saw_name(field.currentText())
 
+            self._log_installer_window(window, button)
             if button is None:
                 return False
             button.click()
@@ -2934,6 +3041,26 @@ class BulkUpdateManagerDialog(QDialog):
         except Exception as exc:
             _log.warning(tag(f"Could not answer MO2's installer window: {exc}"))
             return False
+
+    def _log_installer_window(self, window, button) -> None:
+        """Record each MO2 window met during an install once, and what it got."""
+        if window is self._logged_window:
+            return
+        self._logged_window = window
+        kind = window.objectName() or type(window).__name__
+        answers = self._answers
+        if button is not None:
+            outcome = f"pressed {button.objectName()}"
+        elif kind == _OVERWRITE_DIALOG and answers.wanted_overwrite:
+            outcome = (
+                f"left to the user: the installer showed the name "
+                f"'{answers.seen_name}'"
+            )
+        else:
+            outcome = "left to the user"
+        _log.info(
+            tag(f"Installing {answers.expected_name}: MO2 opened {kind}, {outcome}")
+        )
 
     # -- teardown ----------------------------------------------------------
 
@@ -2968,6 +3095,7 @@ class InstallAnswers:
     def __init__(
         self, overwrite: str = "ask", keep_name: bool = False, mod_name: str = ""
     ):
+        self._overwrite_choice = overwrite
         self._button = _OVERWRITE_BUTTONS.get(overwrite, "")
         self._keep_name = keep_name
         self._expected = mod_name
@@ -2975,6 +3103,19 @@ class InstallAnswers:
 
     def saw_name(self, name: str) -> None:
         self._seen = str(name)
+
+    @property
+    def expected_name(self) -> str:
+        return self._expected
+
+    @property
+    def seen_name(self) -> str:
+        return self._seen
+
+    @property
+    def wanted_overwrite(self) -> bool:
+        """Whether an answer for "Mod Exists" was chosen at all."""
+        return bool(_OVERWRITE_BUTTONS.get(self._overwrite_choice, ""))
 
     def take_name(self) -> str:
         """The name to accept on the Quick Install window, or '' to ask."""

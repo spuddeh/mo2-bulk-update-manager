@@ -117,6 +117,7 @@ class ModEntry:
         "mo2_note",
         "chain_id",
         "chain_position",
+        "priority",
     )
 
     # status values
@@ -182,6 +183,8 @@ class ModEntry:
         # newer, and it does not depend on parsing the version string.
         self.chain_id = ""
         self.chain_position = 0.0
+        # Where the mod sits in MO2's left pane for the current profile.
+        self.priority = -1
 
     @property
     def row_label(self) -> str:
@@ -339,6 +342,7 @@ def collect_mods(
         # itself is only queried once (see UpdateScan).
         entry = ModEntry(mod, domain, read_overrides(mod, plugin_name))
         entry.enabled = enabled
+        entry.priority = mod_list.priority(name)
         entries.append(entry)
 
     entries.sort(key=lambda e: e.display_name.lower())
