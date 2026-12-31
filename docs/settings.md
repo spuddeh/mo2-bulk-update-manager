@@ -91,6 +91,9 @@ paste into `api_key`, from
   an assumed tier, and shown in the window. The scan stops early rather than running you out of
   requests MO2 itself needs. See [Free accounts](free-accounts.md) for what the allowance actually
   is.
+- **Nexus can refuse requests while the hour still has plenty left**, when too many arrive in a short
+  time. The scan then waits and tries again, up to four times. If Nexus still refuses, the scan stops
+  and keeps what it has. **Rescan** asks only for the rest.
 - **Download progress comes from MO2, not from polling.** `IDownloadManager` exposes
   `onDownloadComplete`, `onDownloadFailed` and `onDownloadPaused`, and the id returned by
   `startDownloadNexusFileForGame` is the one those report. MO2 returns `0` when it declines to queue

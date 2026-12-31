@@ -13,18 +13,20 @@ which is the reason this client exists at all.
 from __future__ import annotations
 
 import json
+import math
+import time
 from collections import deque
 from typing import Callable, Optional
 
 try:
-    from PyQt5.QtCore import QObject, QUrl, pyqtSignal
+    from PyQt5.QtCore import QObject, QTimer, QUrl, pyqtSignal
     from PyQt5.QtNetwork import (
         QNetworkAccessManager,
         QNetworkReply,
         QNetworkRequest,
     )
 except ImportError:
-    from PyQt6.QtCore import QObject, QUrl, pyqtSignal
+    from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtSignal
     from PyQt6.QtNetwork import (
         QNetworkAccessManager,
         QNetworkReply,
@@ -123,9 +125,30 @@ class Response:
 # one 500 cost a mod its result on a real run.
 MAX_RETRIES = 2
 
+# Nexus also answers 429 to traffic that is too fast, while the hourly count
+# still has plenty left. Its own client (node-nexus-api) treats that as
+# temporary, and keeps to 20 requests a second after an opening burst. The same
+# rate is used here, with a smaller burst.
+REQUESTS_PER_SECOND = 20
+REQUEST_BURST = 40
+
+# Seconds to wait after each refusal in a row. One more refusal after the last
+# wait ends the attempt.
+SLOW_DOWN_DELAYS = (2, 5, 15, 30)
+
+# How long new requests fail at once after giving up, so the later phases of a
+# scan end quickly instead of repeating every wait.
+GIVE_UP_SECONDS = 60
+
+HOURLY_LIMIT_TEXT = "Nexus API hourly limit nearly exhausted; stopped early."
+SLOW_DOWN_TEXT = (
+    "Nexus asked the plugin to slow down, so it stopped early. "
+    "Wait a few minutes, then press Rescan to carry on."
+)
+
 
 class _Pending:
-    __slots__ = ("url", "callback", "tag", "payload", "attempts", "anonymous")
+    __slots__ = ("url", "callback", "tag", "payload", "attempts", "anonymous", "pause")
 
     def __init__(self, url, callback, tag, payload=None, anonymous=False):
         self.url = url
@@ -135,6 +158,8 @@ class _Pending:
         self.attempts = 0
         # Sent without credentials, so it is not charged to the account.
         self.anonymous = anonymous
+        # How many pauses had happened when this was sent.
+        self.pause = 0
 
 
 class NexusClient(QObject):
@@ -142,9 +167,9 @@ class NexusClient(QObject):
 
     rateLimitChanged = pyqtSignal(object, object)  # hourly remaining, daily remaining
     queueChanged = pyqtSignal(int, int)  # completed, total
+    slowedDown = pyqtSignal(int)  # seconds until the next attempt
 
-    # Nexus meters requests by the hour and the day, not by how many are open
-    # at once. Most of a first scan is several hundred chain fetches of about
+    # Most of a first scan is several hundred chain fetches of about
     # 0.35 s each, so the number in flight sets how long it takes.
     MAX_CONCURRENT = 8
 
@@ -170,7 +195,18 @@ class NexusClient(QObject):
         self.hourly_limit: Optional[int] = None
         self.daily_limit: Optional[int] = None
         self.hourly_floor = DEFAULT_HOURLY_FLOOR
-        self.throttled = False
+        # Why requests were failed without being sent, or "".
+        self.stop_reason = ""
+
+        self._tokens = float(REQUEST_BURST)
+        self._tokens_at = time.monotonic()
+        self._refusals = 0  # in a row
+        self._pauses = 0
+        self._paused_until = 0.0
+        self._gave_up_until = 0.0
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._pump)
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -178,6 +214,7 @@ class NexusClient(QObject):
         """Drop everything queued and abort what is in flight."""
         self._cancelled = True
         self._queue.clear()
+        self._timer.stop()
         for reply in list(self._replies):
             reply.abort()
 
@@ -339,36 +376,88 @@ class NexusClient(QObject):
         self._pump()
 
     def _pump(self) -> None:
-        while (
-            not self._cancelled
-            and self._queue
-            and self._active < self.MAX_CONCURRENT
-            and not self._out_of_budget()
-        ):
+        if self._cancelled or not self._queue:
+            return
+        if self._out_of_budget():
+            self._fail_queue(HOURLY_LIMIT_TEXT)
+            return
+        if time.monotonic() < self._gave_up_until:
+            self._fail_queue(SLOW_DOWN_TEXT)
+            return
+
+        # After a refusal one request goes out alone, to find out whether Nexus
+        # is answering again.
+        limit = 1 if self._refusals else self.MAX_CONCURRENT
+        while self._queue and self._active < limit:
+            wait = self._seconds_to_wait()
+            if wait > 0:
+                self._timer.start(math.ceil(wait * 1000))
+                return
+            self._tokens -= 1
             self._send(self._queue.popleft())
 
-        if self._out_of_budget() and self._queue and not self.throttled:
-            self.throttled = True
+    def _seconds_to_wait(self) -> float:
+        now = time.monotonic()
+        if now < self._paused_until:
+            return self._paused_until - now
+        self._tokens = min(
+            float(REQUEST_BURST),
+            self._tokens + (now - self._tokens_at) * REQUESTS_PER_SECOND,
+        )
+        self._tokens_at = now
+        return max(0.0, (1 - self._tokens) / REQUESTS_PER_SECOND)
+
+    def _fail_queue(self, reason: str) -> None:
+        """Answer everything queued without sending it.
+
+        Applies to requests queued later as well. One left in the queue would
+        never be answered, and the scan waiting for it would never end.
+        """
+        if self.stop_reason != reason:
+            self.stop_reason = reason
             _log.warning(
                 _tag(
-                    f"Stopping early: {self.hourly_remaining} Nexus request(s) left "
-                    f"this hour (floor {self.hourly_floor}), {len(self._queue)} still "
-                    "queued"
+                    f"Stopping early: {reason} {self._budget()}, "
+                    f"{len(self._queue)} request(s) still queued"
                 )
             )
-            # Fail the rest fast rather than hanging the dialog on a wall of 429s.
-            stalled, self._queue = list(self._queue), deque()
-            for item in stalled:
-                self._finish(
-                    item,
-                    Response(
-                        False,
-                        429,
-                        None,
-                        "Nexus API hourly limit nearly exhausted; stopped early.",
-                        item.tag,
-                    ),
+        stalled, self._queue = list(self._queue), deque()
+        for item in stalled:
+            self._finish(item, Response(False, 429, None, reason, item.tag))
+
+    def _refused(self, reply, item: _Pending) -> None:
+        """Put a request Nexus answered with 429 back, and pause before retrying."""
+        self._queue.appendleft(item)
+
+        # Several requests are open at once and are refused together. Only one
+        # sent after the latest pause says that the pause was too short.
+        if item.pause == self._pauses and not self._out_of_budget():
+            raw = bytes(reply.rawHeader(b"Retry-After")).decode("ascii", "ignore").strip()
+            asked = int(raw) if raw.isdigit() else 0
+            if self._refusals >= len(SLOW_DOWN_DELAYS) or asked > GIVE_UP_SECONDS:
+                self._refusals = 0
+                self._gave_up_until = time.monotonic() + max(asked, GIVE_UP_SECONDS)
+            else:
+                delay = max(asked, SLOW_DOWN_DELAYS[self._refusals])
+                self._refusals += 1
+                self._paused_until = time.monotonic() + delay
+                self._tokens = 0.0
+                self._tokens_at = self._paused_until
+                _log.warning(
+                    _tag(
+                        f"Nexus refused {item.tag} (429). {self._budget()}. "
+                        f"Trying again in {delay} s"
+                    )
                 )
+                self.slowedDown.emit(math.ceil(delay))
+            self._pauses += 1
+        self._pump()
+
+    def _budget(self) -> str:
+        return (
+            f"{self.hourly_remaining} of {self.hourly_limit} left this hour, "
+            f"{self.daily_remaining} of {self.daily_limit} today"
+        )
 
     def _out_of_budget(self) -> bool:
         return (
@@ -396,6 +485,7 @@ class NexusClient(QObject):
             reply = self._nam.post(
                 request, json.dumps(item.payload).encode("utf-8")
             )
+        item.pause = self._pauses
         self._active += 1
         self._replies.append(reply)
         reply.finished.connect(lambda r=reply, i=item: self._on_finished(r, i))
@@ -416,6 +506,12 @@ class NexusClient(QObject):
         if net_error == QNetworkReply.NetworkError.OperationCanceledError:
             self._finish(item, Response(False, status, None, "Cancelled.", item.tag))
             return
+
+        if status == 429 and not self._cancelled:
+            self._refused(reply, item)
+            return
+        if status and item.pause == self._pauses:
+            self._refusals = 0
 
         if 200 <= status < 300:
             try:

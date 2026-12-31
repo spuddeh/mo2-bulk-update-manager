@@ -2,7 +2,7 @@
 
 The plugin is an `IPluginTool`. It imports `mobase` and PyQt from MO2's own embedded interpreter,
 neither of which exists on a normal Python install, so **the only complete test is a restart and
-rescan inside MO2**. Four harnesses exist to keep that loop short. Each is useful for one thing and
+rescan inside MO2**. Five harnesses exist to keep that loop short. Each is useful for one thing and
 blind to the rest, and saying which is the point.
 
 ## `tools/umd_debug.py`
@@ -73,6 +73,19 @@ instances and died on the first scan, because nothing outside a live scan calls 
 **`py_compile` proves a file parses, not that a method still exists.** A harness that calls the
 changed function directly proves less than it looks like it does, because it reaches the code it was
 written against and nothing around it.
+
+## `tools/test_nexus.py`
+
+Runs the Nexus client and whole scans against a simulated Nexus that refuses requests. It covers the
+wait and retry, giving up, the hourly limit, pacing, and closing during a wait. It takes an MO2
+instance for its PyQt6.
+
+```bash
+python tools/test_nexus.py "D:/path/to/an/MO2/instance"
+```
+
+**Blind spot:** when the real Nexus refuses requests is an assumption here. The network is simulated,
+so nothing about HTTP itself is covered.
 
 ## `tools/test_window.py`
 

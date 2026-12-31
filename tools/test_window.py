@@ -707,6 +707,18 @@ QTimer.singleShot(100, lambda: app.activeModalWidget()._pick("install"))
 beside._install_entries(beside._entries[:1])
 check("also when an install fails", app.activeModalWidget() is None)
 
+print("Nexus asking for a pause")
+window = open_window([entry("Slow", ModEntry.CURRENT)])
+before = window._status_label.text()
+window._on_slowed_down(5)
+check("the summary stays outside a scan", window._status_label.text() == before)
+window._busy = True
+window._on_slowed_down(5)
+check("a scan says it is waiting", "5 second" in window._status_label.text(),
+      window._status_label.text())
+window._busy = False
+window.close()
+
 print("closing")
 deleted = []
 beside.destroyed.connect(lambda: deleted.append("closed"))

@@ -992,6 +992,7 @@ class BulkUpdateManagerDialog(QDialog):
 
         self._client = NexusClient(auth, mo2_version(self._organizer), self)
         self._client.rateLimitChanged.connect(self._on_rate_limit)
+        self._client.slowedDown.connect(self._on_slowed_down)
 
         self._entries, skipped, self._disabled_count = collect_mods(
             self._organizer,
@@ -1152,6 +1153,14 @@ class BulkUpdateManagerDialog(QDialog):
             limit = getattr(client, "daily_limit", None)
             parts.append(f"{daily} of {limit} today" if limit else f"{daily} today")
         self._rate_label.setText("Nexus API: " + ", ".join(parts) if parts else "")
+
+    def _on_slowed_down(self, seconds: int) -> None:
+        # Outside a scan the status line holds the scan's summary.
+        if self._busy:
+            self._status_label.setText(
+                "Nexus asked the plugin to slow down. "
+                f"Trying again in {seconds} second(s)..."
+            )
 
     def _on_scan_failed(self, error: str) -> None:
         if self._closed:

@@ -735,7 +735,9 @@ class UpdateScan(QObject):
 
     def _on_page_files(self, response) -> None:
         _, domain, mod_id = response.tag
-        files = (response.data or {}).get("files") or [] if response.ok else []
+        # None, not an empty list, when Nexus did not answer: an empty list says
+        # the page has no files.
+        files = (response.data or {}).get("files") or [] if response.ok else None
         for entry in self._dead_ends:
             if entry.key == (domain, mod_id):
                 entry.files = files
@@ -783,6 +785,14 @@ class UpdateScan(QObject):
                 "name, so this file's update chain ends here."
             )
             self._note_download(entry)
+            return
+
+        if entry.files is None:
+            entry.status = ModEntry.UNCHECKED
+            entry.message = (
+                "Nexus has retired this file, and the page could not be asked "
+                "what replaced it."
+            )
             return
 
         candidate = current_on_page(entry.files)
@@ -879,6 +889,9 @@ class UpdateScan(QObject):
     # -- wrap up -----------------------------------------------------------
 
     def _complete(self) -> None:
+        if self._client.stop_reason:
+            self._notes.append(self._client.stop_reason)
+
         error = self._cache.save()
         if error:
             _log.error(tag(error))
