@@ -49,11 +49,12 @@ from PyQt6.QtWidgets import (  # noqa: E402
     QCheckBox,
     QComboBox,
     QDialog,
+    QMainWindow,
     QPushButton,
     QVBoxLayout,
 )
 
-from mo2_bulk_update_manager import dialog, downloads  # noqa: E402
+from mo2_bulk_update_manager import dialog, downloads, plugin  # noqa: E402
 from mo2_bulk_update_manager.scanner import ModEntry  # noqa: E402
 
 app = QApplication([])
@@ -516,6 +517,217 @@ got = run_installs("replace")
 check("Replace all", got == ["replaceBtn", "replaceBtn"], got)
 got = run_installs("replace", typed="Some Other Mod")
 check("a mod renamed in its installer is left to the user", got == ["", ""], got)
+
+print("MO2 beside the window")
+
+
+def off_screen(widget):
+    """Really shown, so that Windows orders it, without taking the focus."""
+    widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+    widget.move(-6000, -6000)
+    widget.show()
+    app.processEvents()
+    return widget
+
+
+def wait(ms):
+    until = time.monotonic() + ms / 1000
+    while time.monotonic() < until:
+        app.processEvents()
+
+
+def close_from_outside(widget):
+    """What the X button sends."""
+    user32.SendMessageW(wintypes.HWND(int(widget.winId())), 0x0010, 0, 0)
+    app.processEvents()
+
+
+class MO2Window(QMainWindow):
+    closes = 0
+
+    def closeEvent(self, event):
+        self.closes += 1
+        event.ignore()
+
+
+class ListedMod(FakeMod):
+    installed = "1.0.0"
+
+    def version(self):
+        return mobase.VersionInfo(self.installed)
+
+    def isBackup(self):
+        return False
+
+
+class FakeModList:
+    def __init__(self, names):
+        self.mods = {n: ListedMod(n, i + 1) for i, n in enumerate(names)}
+
+    def allMods(self):
+        return list(self.mods)
+
+    def getMod(self, name):
+        return self.mods.get(name)
+
+    def priority(self, name):
+        return list(self.mods).index(name)
+
+    def state(self, _name):
+        return 1
+
+
+mo2 = off_screen(MO2Window())
+tool = plugin.BulkUpdateManagerPlugin()
+tool.init(organizer)
+tool.setParentWidget(mo2)
+organizer.managedGame = lambda: None
+organizer.appVersion = lambda: mobase.VersionInfo("2.5.3")
+organizer.version = organizer.appVersion
+
+tool.display()
+beside = tool._dialog
+beside.move(-6000, -6000)
+app.processEvents()
+check("opening it returns to MO2 at once", beside.isVisible())
+check("and MO2 is not blocked", app.activeModalWidget() is None)
+close_from_outside(mo2)
+check("so MO2 takes input", mo2.closes == 1, mo2.closes)
+user32.GetWindow.restype = ctypes.c_void_p
+check("MO2 can be put in front of it",
+      not user32.GetWindow(wintypes.HWND(int(beside.winId())), 4))  # GW_OWNER
+tool.display()
+check("opening it again reuses the window", tool._dialog is beside)
+
+names = ["Alpha", "Bravo", "Charlie"]
+mod_list = FakeModList(names)
+organizer.modList = lambda: mod_list
+organizer.profileName = lambda: "Default"
+beside._entries = [entry(n, ModEntry.DOWNLOADED, mod_id=i + 1) for i, n in enumerate(names)]
+for i, made in enumerate(beside._entries):
+    made.priority = i
+beside._known_mods, beside._scanned_profile = set(names), "Default"
+beside._populate(beside._entries)
+beside._status_label.setText("untouched")
+beside._sync_with_mo2()
+check("nothing changed, nothing said", beside._status_label.text() == "untouched",
+      beside._status_label.text())
+kept_mod = mod_list.mods.pop("Alpha")
+mod_list.mods["Alpha renamed"] = ListedMod("Alpha renamed", 1)
+mod_list.mods["Bravo"].installed = "2.0.0"
+gone_row = beside._entries[0]
+beside._sync_with_mo2()
+check("a renamed mod's row goes", [e.display_name for e in beside._entries] == names[1:],
+      [e.display_name for e in beside._entries])
+check("the order is read again", [e.priority for e in beside._entries] == [0, 1],
+      [e.priority for e in beside._entries])
+said = beside._status_label.text()
+check("and the window says what changed", "1 mod(s) removed" in said and "2 mod(s) were added" in said, said)
+beside._status_label.setText("untouched")
+beside._sync_with_mo2()
+check("once", beside._status_label.text() == "untouched", beside._status_label.text())
+calls = []
+organizer.install = lambda path, name: calls.append(name)
+beside._install_entries([gone_row])
+check("a row that is gone cannot be installed", calls == [], calls)
+
+print("MO2 during an install")
+seen = {}
+
+
+def covered(window):
+    return dialog._is_below(int(window.winId()), {int(mo2.winId()), int(beside.winId())})
+
+
+def install_fomod(_path, name):
+    # Between MO2's own windows, with none of them open.
+    before = mo2.closes
+    close_from_outside(mo2)
+    close_from_outside(beside)
+    seen["blocked"] = mo2.closes == before and beside.isVisible()
+
+    installer = QDialog()
+    installer.setObjectName("FomodInstallerDialog")
+    installer.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+    installer.move(-6000, -6000)
+
+    def cover(by):
+        user32.SetWindowPos(wintypes.HWND(int(by.winId())), None, 0, 0, 0, 0, 0x0013)
+        dialog._foreground_window = lambda: int(by.winId())
+        return covered(installer)
+
+    def script():
+        seen["took input"] = app.activeModalWidget() is installer
+        for key, by in (("MO2", mo2), ("this window", beside)):
+            was = cover(by)
+            wait(400)
+            seen[key] = was and not covered(installer)
+        was = cover(mo2)
+        dialog._foreground_window = lambda: int(installer.winId())
+        wait(400)
+        seen["focused"] = was and not covered(installer)
+        cover(mo2)
+        dialog._foreground_window = lambda: 0
+        installer.raise_()
+        cover_elsewhere = user32.SetWindowPos(
+            wintypes.HWND(int(mo2.winId())), None, 0, 0, 0, 0, 0x0013)
+        wait(400)
+        seen["another program"] = bool(cover_elsewhere) and covered(installer)
+        installer.accept()
+
+    QTimer.singleShot(300, script)
+    installer.exec()
+    return Installed(name)
+
+
+foreground = dialog._foreground_window
+organizer.install = install_fomod
+beside._start_scan = lambda deep: None
+QTimer.singleShot(100, lambda: app.activeModalWidget()._pick("install"))
+beside._install_entries(beside._entries[:1])
+dialog._foreground_window = foreground
+check("both windows are blocked between installers", seen["blocked"], seen)
+check("MO2's installer still takes input", seen["took input"], seen)
+check("MO2 cannot stay in front of an installer", seen["MO2"], seen)
+check("nor can this window", seen["this window"], seen)
+check("nor when the installer has the focus behind it", seen["focused"], seen)
+check("while the user is in another program, nothing moves", seen["another program"], seen)
+before = mo2.closes
+close_from_outside(mo2)
+check("MO2 is free again afterwards", mo2.closes == before + 1 and app.activeModalWidget() is None)
+
+
+def explode(_path, _name):
+    raise RuntimeError("no")
+
+
+organizer.install = explode
+beside._confirm_list = lambda *args, **kwargs: "close"
+QTimer.singleShot(100, lambda: app.activeModalWidget()._pick("install"))
+beside._install_entries(beside._entries[:1])
+check("also when an install fails", app.activeModalWidget() is None)
+
+print("closing")
+deleted = []
+beside.destroyed.connect(lambda: deleted.append("closed"))
+close_from_outside(beside)
+wait(50)
+check("closing lets the next one open", tool._dialog is None and deleted == ["closed"], deleted)
+tool.display()
+again = tool._dialog
+again.move(-6000, -6000)
+check("and it is a new window", again is not beside and again.isVisible())
+again.destroyed.connect(lambda: deleted.append("quit"))
+# MO2 leaves with exit(), which unlike quit() asks no window to close first.
+QTimer.singleShot(50, lambda: app.exit(0))
+app.exec()
+check("quitting MO2 closes the window with it",
+      again._closed and deleted == ["closed", "quit"], deleted)
+boxes = []
+dialog.QMessageBox.warning = lambda *args: boxes.append(args)
+again._on_scan_failed("Cancelled.")
+again._on_scan_finished([], "")
+check("a scan cut off by closing says nothing", boxes == [], boxes)
 
 print()
 print("FAILED: " + ", ".join(FAILURES) if FAILURES else "all checks passed")

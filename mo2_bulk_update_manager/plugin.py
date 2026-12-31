@@ -26,6 +26,8 @@ class BulkUpdateManagerPlugin(mobase.IPluginTool):
         super().__init__()
         self._organizer = None
         self._parent = None
+        self._dialog = None
+        self._closing = None
 
     def init(self, organizer: mobase.IOrganizer) -> bool:
         self._organizer = organizer
@@ -127,6 +129,10 @@ class BulkUpdateManagerPlugin(mobase.IPluginTool):
         ]
 
     def display(self):
+        if self._dialog is not None:
+            self._dialog.bring_to_front()
+            return
+
         game = self._organizer.managedGame()
         _log.info(
             tag(
@@ -135,4 +141,12 @@ class BulkUpdateManagerPlugin(mobase.IPluginTool):
             )
         )
         dialog = BulkUpdateManagerDialog(self._organizer, PLUGIN_NAME, self._parent)
-        dialog.exec()
+        dialog.finished.connect(self._on_closed)
+        self._dialog = dialog
+        # Not `exec()`, which would block MO2 until the window closes.
+        dialog.show()
+
+    def _on_closed(self, _result: int = 0) -> None:
+        # Kept until the next close. Dropping the last reference here would
+        # delete the window while Qt is still closing it.
+        self._closing, self._dialog = self._dialog, None

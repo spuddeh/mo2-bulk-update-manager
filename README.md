@@ -48,6 +48,10 @@ To update the plugin, delete the old folder and drop the new one in its place. S
 4. Tick what you want, then hit **Download selected** or **Install selected**.
 5. Rows update themselves as the downloads finish. No rescan needed.
 
+MO2 stays usable while the window is open, so you can look a mod up in your list or notes. It is locked
+only while mods install. If you remove, rename or update a mod in MO2, the window says so when you come
+back to it.
+
 **Select several rows with Ctrl or Shift** to handle them together. Click one checkbox to tick them
 all, or right-click to download, install or open the lot.
 

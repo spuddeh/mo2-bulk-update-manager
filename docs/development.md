@@ -83,6 +83,8 @@ python tools/test_window.py "D:/path/to/an/MO2/instance"
 ```
 
 It covers selecting and ticking rows, the MO2 notes column, and answering MO2's *Mod Exists* window.
+It also covers using MO2 beside the window: what is locked during an install, keeping an installer in
+front, catching up with a changed mod list, and closing with MO2.
 It needs the same Python minor version as the instance: 3.13 for the 2.5.3 betas.
 
 Leave the keyboard alone while it runs. Windows shares the real Ctrl and Shift state with the test, so

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import html
 import os
 import re
@@ -9,7 +10,7 @@ import time
 from typing import Optional
 
 try:
-    from PyQt5.QtCore import QItemSelectionModel, QRect, Qt, QTimer, QUrl
+    from PyQt5.QtCore import QEvent, QItemSelectionModel, QRect, Qt, QTimer, QUrl
     from PyQt5.QtGui import (
         QBrush,
         QDesktopServices,
@@ -43,7 +44,7 @@ try:
         QWidget,
     )
 except ImportError:
-    from PyQt6.QtCore import QItemSelectionModel, QRect, Qt, QTimer, QUrl
+    from PyQt6.QtCore import QEvent, QItemSelectionModel, QRect, Qt, QTimer, QUrl
     from PyQt6.QtGui import (
         QBrush,
         QDesktopServices,
@@ -634,8 +635,25 @@ class ConfirmListDialog(QDialog):
 
 
 class BulkUpdateManagerDialog(QDialog):
-    def __init__(self, organizer: mobase.IOrganizer, plugin_name: str, parent=None):
-        super().__init__(parent)
+    """The window. It is open beside MO2, which stays usable except in an install.
+
+    It has no Qt parent on purpose. Windows keeps an owned window in front of
+    its owner, so as a child of MO2's window it would always cover the mod list
+    the user went to look at. `mo2_window` is only used to pick a screen and to
+    tell when MO2 is covering an installer.
+    """
+
+    def __init__(self, organizer: mobase.IOrganizer, plugin_name: str, mo2_window=None):
+        super().__init__(None, Qt.WindowType.Window)
+        self._mo2_window = mo2_window
+        # Holds MO2 still while an install runs. See _lock_mo2.
+        self._install_lock: Optional[QDialog] = None
+        self._busy = False
+        # MO2's mod names and profile at the last scan, and the mods already
+        # reported as changed since. See _sync_with_mo2.
+        self._known_mods: set = set()
+        self._scanned_profile = ""
+        self._reported: set = set()
         self._organizer = organizer
         self._plugin_name = plugin_name
         self._entries: list[ModEntry] = []
@@ -692,6 +710,9 @@ class BulkUpdateManagerDialog(QDialog):
         self._build_ui()
         self._restore_geometry()
         self._watch_downloads()
+        # MO2 quits without closing this window, and a widget that outlives the
+        # application can crash the exit.
+        QApplication.instance().aboutToQuit.connect(self.reject)
         if self._flag("scan_on_open", True):
             self._start_scan(deep=False)
         else:
@@ -881,13 +902,12 @@ class BulkUpdateManagerDialog(QDialog):
     def _available_rect(self):
         """The usable area of the screen this window is opening on.
 
-        Prefers the parent's screen, so on a multi-monitor setup the window
-        sizes to the monitor MO2 is on rather than to the primary one.
+        Prefers MO2's screen, so on a multi-monitor setup the window sizes to
+        the monitor MO2 is on rather than to the primary one.
         """
         screen = None
-        parent = self.parentWidget()
-        if parent is not None:
-            screen = parent.screen()
+        if self._mo2_window is not None:
+            screen = self._mo2_window.screen()
         if screen is None:
             screen = self.screen() or QGuiApplication.primaryScreen()
         return screen.availableGeometry() if screen is not None else None
@@ -979,6 +999,9 @@ class BulkUpdateManagerDialog(QDialog):
             include_disabled=self._flag("check_disabled_mods", True),
         )
         self._skipped_count = len(skipped)
+        self._known_mods = self._mod_names()
+        self._scanned_profile = self._profile_name()
+        self._reported.clear()
         self._seed_installed_ids()
         for entry in self._entries:
             if entry.internal_name in self._unignored:
@@ -1101,6 +1124,7 @@ class BulkUpdateManagerDialog(QDialog):
             self._start_scan(deep=True)
 
     def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
         self._rescan_btn.setEnabled(not busy)
         self._deep_btn.setEnabled(not busy)
         if busy:
@@ -1130,12 +1154,18 @@ class BulkUpdateManagerDialog(QDialog):
         self._rate_label.setText("Nexus API: " + ", ".join(parts) if parts else "")
 
     def _on_scan_failed(self, error: str) -> None:
+        if self._closed:
+            # Closing cancels the scan, which reports that as a failure. A
+            # message box here would hold up MO2's exit.
+            return
         _log.error(tag(f"Scan failed: {error}"))
         self._set_busy(False)
         self._status_label.setText(error)
         QMessageBox.warning(self, "Nexus check failed", error)
 
     def _on_scan_finished(self, entries: list, note: str) -> None:
+        if self._closed:
+            return
         self._set_busy(False)
         self._entries = entries
         self._populate(entries)
@@ -1162,6 +1192,92 @@ class BulkUpdateManagerDialog(QDialog):
         if self._account:
             summary = f"[{self._account}]  " + summary
         self._status_label.setText(summary + ("  " + note if note else ""))
+        # The mod list may have changed while the scan ran.
+        self._sync_with_mo2()
+
+    # -- changes made in MO2 -----------------------------------------------
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            QTimer.singleShot(0, self._sync_with_mo2)
+
+    def _mod_names(self) -> set:
+        try:
+            return set(self._organizer.modList().allMods())
+        except Exception as exc:
+            _log.debug(tag(f"Could not read MO2's mod list: {exc}"))
+            return set()
+
+    def _profile_name(self) -> str:
+        try:
+            return str(self._organizer.profileName())
+        except Exception:
+            return ""
+
+    def _sync_with_mo2(self) -> None:
+        """Catch up with what the user did in MO2 since the scan.
+
+        MO2 is usable while this window is open, so a mod can be removed,
+        renamed, reordered or updated there. A row installs under the name it
+        was scanned with, so installing one whose mod was renamed creates a
+        second mod. Those rows are dropped.
+        Order and enabled state are read again. Anything that needs Nexus is
+        only reported, since a rescan is the user's to start.
+
+        MO2 has no signal for a rename, so this compares names whenever the
+        window is activated rather than listening for changes.
+        """
+        if self._closed or self._busy or self._install_lock is not None:
+            return
+        names = self._mod_names()
+        if not names:
+            return
+
+        mod_list = self._organizer.modList()
+        kept, changed, redraw = [], set(), False
+        for entry in self._entries:
+            name = entry.internal_name
+            mod = mod_list.getMod(name) if name in names else None
+            if mod is None:
+                continue
+            kept.append(entry)
+            priority = mod_list.priority(name)
+            enabled = bool(mod_list.state(name) & mobase.ModState.active)
+            if (priority, enabled) != (entry.priority, entry.enabled):
+                entry.priority, entry.enabled = priority, enabled
+                redraw = True
+            if mod.version().canonicalString() != entry.installed_version:
+                changed.add(name)
+
+        for name in names - self._known_mods:
+            mod = mod_list.getMod(name)
+            if mod is not None and not mod.isBackup() and mod.nexusId() > 0:
+                changed.add(name)
+        self._known_mods = names
+
+        gone = len(self._entries) - len(kept)
+        fresh = changed - self._reported
+        self._reported |= changed
+        profile = self._profile_name()
+        switched = profile != self._scanned_profile
+        self._scanned_profile = profile
+
+        if gone or redraw:
+            self._entries = kept
+            self._populate(kept)
+
+        parts = []
+        if gone:
+            parts.append(f"{gone} mod(s) removed or renamed in MO2 left this list.")
+        if fresh:
+            parts.append(f"{len(fresh)} mod(s) were added or updated in MO2.")
+        if switched and not self._flag("check_disabled_mods", True):
+            parts.append("MO2 is on another profile, with other mods enabled.")
+        if parts:
+            text = " ".join(parts) + " Press Rescan to check again."
+            _log.info(tag(text))
+            self._status_label.setText(text)
 
     def _write_back_versions(self, entries: list) -> None:
         """Tell MO2 about newer versions so its own modlist shows the flag too."""
@@ -2456,7 +2572,9 @@ class BulkUpdateManagerDialog(QDialog):
         `_just_installed` bookkeeping as the button does. A single row that
         skipped any of that would be a second, quietly different install path.
         """
-        targets = [e for e in entries if e.download is not None]
+        self._sync_with_mo2()
+        listed = {id(e) for e in self._entries}
+        targets = [e for e in entries if e.download is not None and id(e) in listed]
         if not targets:
             return
 
@@ -2509,9 +2627,8 @@ class BulkUpdateManagerDialog(QDialog):
 
         hide_after = self._hide_downloads_after_install()
         installed, hidden, failed = 0, 0, []
-        # MO2 builds its installer windows without a parent and shows them with
-        # `exec()`, so the window manager is free to leave them behind this
-        # one. Started before the first install and stopped after the last.
+        # Both cover the whole batch, including the gaps between two installs.
+        self._lock_mo2()
         focus = self._watch_for_installer_window()
         try:
             for entry in targets:
@@ -2560,8 +2677,12 @@ class BulkUpdateManagerDialog(QDialog):
 
         finally:
             focus.stop()
+            self._unlock_mo2()
             self._raised_window = None
             self._answers = InstallAnswers()
+
+        # MO2's own installer windows bring MO2 forward with them.
+        self.bring_to_front()
 
         if failed:
             self._confirm_list(
@@ -2967,14 +3088,40 @@ class BulkUpdateManagerDialog(QDialog):
 
     # -- installer focus ---------------------------------------------------
 
+    def bring_to_front(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _lock_mo2(self) -> None:
+        """Block MO2's window and this one until `_unlock_mo2`.
+
+        `installMod` runs MO2's event loop, and MO2 rebuilds its mod list after
+        each install, so a mod removed or a profile switched part way through a
+        batch would change what the rest of it installs into. A modal window
+        that is never drawn blocks both. MO2's installers open after it, so
+        they still take input.
+        """
+        lock = QDialog(self)
+        lock.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        lock.setWindowModality(Qt.WindowModality.ApplicationModal)
+        lock.show()
+        self._install_lock = lock
+
+    def _unlock_mo2(self) -> None:
+        lock, self._install_lock = self._install_lock, None
+        if lock is not None:
+            lock.hide()
+            lock.deleteLater()
+
     def _watch_for_installer_window(self) -> QTimer:
         """Raise MO2's installer for as long as `installMod` is running.
 
         MO2 constructs the FOMOD dialog with no parent
         (`installer_fomod/src/installerfomod.cpp:218`) and shows it with
-        `exec()`, so nothing puts it in front of this window: the user is left
-        looking at a list that has stopped moving while the installer waits
-        off-screen for an answer. `exec()` runs a nested event loop, so a timer
+        `exec()`, so nothing keeps it in front of MO2 or of this window. If
+        either ends up over it, neither can be used until it is answered. `exec()` runs a nested event loop, so a timer
         started here keeps firing while `installMod` blocks, and by the time it
         does the installer is the application's modal widget.
 
@@ -2988,15 +3135,17 @@ class BulkUpdateManagerDialog(QDialog):
         return timer
 
     def _raise_installer_window(self) -> None:
-        """Bring whatever MO2 has opened over this window to the front, once."""
+        """Bring MO2's installer to the front, and back there if it gets covered."""
         window = QApplication.activeModalWidget()
-        if window is None or window is self:
+        if window is None or window is self or window is self._install_lock:
             return
         if self._answer_installer(window):
             return
         # Raising on every tick would fight the user, who is entitled to put a
-        # screenshot or a readme in front of the installer while deciding.
-        if window is self._raised_window:
+        # screenshot or a readme in front of the installer while deciding. MO2
+        # and this window are different: both are locked, so neither is any use
+        # in front of it.
+        if window is self._raised_window and not self._is_covered(window):
             return
         self._raised_window = window
         try:
@@ -3004,6 +3153,21 @@ class BulkUpdateManagerDialog(QDialog):
             window.activateWindow()
         except Exception as exc:
             _log.debug(tag(f"Could not raise the installer window: {exc}"))
+
+    def _is_covered(self, window) -> bool:
+        """Whether MO2 or this window is over the installer while the user is in MO2."""
+        try:
+            blocked = {
+                int(w.winId()) for w in (self, self._mo2_window) if w is not None
+            }
+            handle = int(window.winId())
+            # The installer can hold the focus and still be out of sight.
+            return _foreground_window() in blocked | {handle} and _is_below(
+                handle, blocked
+            )
+        except Exception as exc:
+            _log.debug(tag(f"Could not read the window order: {exc}"))
+            return False
 
     def _answer_installer(self, window) -> bool:
         """Press the chosen button on MO2's name and "Mod Exists" windows.
@@ -3065,6 +3229,8 @@ class BulkUpdateManagerDialog(QDialog):
     # -- teardown ----------------------------------------------------------
 
     def reject(self):
+        if self._closed:
+            return
         # MO2's download handlers cannot be unregistered, so mark the window
         # gone and let them return early rather than touch dead widgets.
         self._closed = True
@@ -3075,9 +3241,30 @@ class BulkUpdateManagerDialog(QDialog):
             self._client.cancel()
         self._cache.save()
         super().reject()
+        self.deleteLater()
 
 
 # -- helpers ---------------------------------------------------------------
+
+
+def _foreground_window() -> int:
+    """The handle of the window the user is in, in any program."""
+    user32 = ctypes.WinDLL("user32")
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    return user32.GetForegroundWindow() or 0
+
+
+def _is_below(handle: int, others: set) -> bool:
+    """Whether any of `others` is in front of `handle` on the desktop."""
+    user32 = ctypes.WinDLL("user32")
+    user32.GetWindow.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+    user32.GetWindow.restype = ctypes.c_void_p
+    above = user32.GetWindow(handle, 3)  # GW_HWNDPREV
+    while above:
+        if above in others:
+            return True
+        above = user32.GetWindow(above, 3)
+    return False
 
 
 class InstallAnswers:
